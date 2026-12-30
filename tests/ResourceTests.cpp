@@ -987,6 +987,16 @@ TEST_CASE("ResourceTests::GlobalLockOwnership", "[resource]")
     first.reset();
     REQUIRE(first.get() == nullptr);
     REQUIRE((GlobalFlags(memory.get()) & GMEM_LOCKCOUNT) == 0);
+
+    // An output API returning an already locked handle uses the original base interface.
+    auto locked = GlobalLock(memory.get());
+    REQUIRE(locked);
+    *second.put() = memory.get();
+    REQUIRE(second.get() == locked);
+    REQUIRE((GlobalFlags(memory.get()) & GMEM_LOCKCOUNT) == 1);
+    REQUIRE(second.release() == memory.get());
+    REQUIRE(second.get() == nullptr);
+    GlobalUnlock(memory.get());
 }
 #endif
 

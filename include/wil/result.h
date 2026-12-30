@@ -115,6 +115,9 @@ namespace details_abi
         }
 
     private:
+        template <typename>
+        friend class ProcessLocalStorageData;
+
         HRESULT CreateFromValueInternal(PCWSTR name, bool is64Bit, unsigned __int64 value)
         {
             WI_ASSERT(!m_semaphore && !m_semaphoreHigh); // call Destroy first
@@ -126,8 +129,8 @@ namespace details_abi
                 (!is64Bit && WI_IsAnyFlagSet(value, 0xFFFFFFFF80000000)) || (is64Bit && WI_IsAnyFlagSet(value, 0xC000000000000000)));
 
             wchar_t localName[MAX_PATH];
-            WI_VERIFY_SUCCEEDED(StringCchCopyW(localName, ARRAYSIZE(localName), name));
-            WI_VERIFY_SUCCEEDED(StringCchCatW(localName, ARRAYSIZE(localName), __WI_SEMAHPORE_VERSION));
+            __WIL_PRIVATE_RETURN_IF_FAILED(StringCchCopyW(localName, ARRAYSIZE(localName), name));
+            __WIL_PRIVATE_RETURN_IF_FAILED(StringCchCatW(localName, ARRAYSIZE(localName), __WI_SEMAHPORE_VERSION));
 
             const unsigned long highPart = static_cast<unsigned long>(value >> 31);
             const unsigned long lowPart = static_cast<unsigned long>(value & 0x000000007FFFFFFF);
@@ -135,13 +138,16 @@ namespace details_abi
             // We set the count of the semaphore equal to the max (the value we're storing).  The only exception to that
             // is ZERO, where you can't create a semaphore of value ZERO, where we push the max to one and use a count of ZERO.
 
-            __WIL_PRIVATE_RETURN_IF_FAILED(
-                m_semaphore.create(static_cast<LONG>(lowPart), static_cast<LONG>((lowPart > 0) ? lowPart : 1), localName));
+            bool existed = false;
+            __WIL_PRIVATE_RETURN_IF_FAILED(m_semaphore.create(
+                static_cast<LONG>(lowPart), static_cast<LONG>((lowPart > 0) ? lowPart : 1), localName, SEMAPHORE_ALL_ACCESS, nullptr, &existed));
+            __WIL_PRIVATE_RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS), existed);
             if (is64Bit)
             {
-                WI_VERIFY_SUCCEEDED(StringCchCatW(localName, ARRAYSIZE(localName), L"h"));
-                __WIL_PRIVATE_RETURN_IF_FAILED(
-                    m_semaphoreHigh.create(static_cast<LONG>(highPart), static_cast<LONG>((highPart > 0) ? highPart : 1), localName));
+                __WIL_PRIVATE_RETURN_IF_FAILED(StringCchCatW(localName, ARRAYSIZE(localName), L"h"));
+                __WIL_PRIVATE_RETURN_IF_FAILED(m_semaphoreHigh.create(
+                    static_cast<LONG>(highPart), static_cast<LONG>((highPart > 0) ? highPart : 1), localName, SEMAPHORE_ALL_ACCESS, nullptr, &existed));
+                __WIL_PRIVATE_RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS), existed);
             }
 
             return S_OK;
@@ -192,14 +198,15 @@ namespace details_abi
             return S_OK;
         }
 
-        static HRESULT TryGetValueInternal(PCWSTR name, bool is64Bit, _Out_ unsigned __int64* value, _Out_opt_ bool* retrieved)
+        static HRESULT TryGetValueInternal(
+            PCWSTR name, bool is64Bit, _Out_ unsigned __int64* value, _Out_opt_ bool* retrieved, SemaphoreValue* opened = nullptr)
         {
             assign_to_opt_param(retrieved, false);
             *value = 0;
 
             wchar_t localName[MAX_PATH];
-            WI_VERIFY_SUCCEEDED(StringCchCopyW(localName, ARRAYSIZE(localName), name));
-            WI_VERIFY_SUCCEEDED(StringCchCatW(localName, ARRAYSIZE(localName), __WI_SEMAHPORE_VERSION));
+            __WIL_PRIVATE_RETURN_IF_FAILED(StringCchCopyW(localName, ARRAYSIZE(localName), name));
+            __WIL_PRIVATE_RETURN_IF_FAILED(StringCchCatW(localName, ARRAYSIZE(localName), __WI_SEMAHPORE_VERSION));
 
             wil::unique_semaphore_nothrow semaphoreLow(::OpenSemaphoreW(SEMAPHORE_ALL_ACCESS, FALSE, localName));
             if (!semaphoreLow)
@@ -210,13 +217,14 @@ namespace details_abi
 
             LONG countLow = 0;
             LONG countHigh = 0;
+            wil::unique_semaphore_nothrow semaphoreHigh;
 
             __WIL_PRIVATE_RETURN_IF_FAILED(GetValueFromSemaphore(semaphoreLow.get(), &countLow));
 
             if (is64Bit)
             {
-                WI_VERIFY_SUCCEEDED(StringCchCatW(localName, ARRAYSIZE(localName), L"h"));
-                wil::unique_semaphore_nothrow semaphoreHigh(::OpenSemaphoreW(SEMAPHORE_ALL_ACCESS, FALSE, localName));
+                __WIL_PRIVATE_RETURN_IF_FAILED(StringCchCatW(localName, ARRAYSIZE(localName), L"h"));
+                semaphoreHigh.reset(::OpenSemaphoreW(SEMAPHORE_ALL_ACCESS, FALSE, localName));
                 __WIL_PRIVATE_RETURN_LAST_ERROR_IF_NULL(semaphoreHigh);
 
                 __WIL_PRIVATE_RETURN_IF_FAILED(GetValueFromSemaphore(semaphoreHigh.get(), &countHigh));
@@ -227,6 +235,11 @@ namespace details_abi
             const unsigned __int64 newValueHigh = (static_cast<unsigned __int64>(countHigh) << 31);
             const unsigned __int64 newValueLow = static_cast<unsigned __int64>(countLow);
 
+            if (opened)
+            {
+                opened->m_semaphore = wistd::move(semaphoreLow);
+                opened->m_semaphoreHigh = wistd::move(semaphoreHigh);
+            }
             assign_to_opt_param(retrieved, true);
             *value = (newValueHigh | newValueLow);
             return S_OK;
@@ -288,8 +301,8 @@ namespace details_abi
 
             const DWORD size = static_cast<DWORD>(sizeof(ProcessLocalStorageData<T>));
             wchar_t name[MAX_PATH];
-            WI_VERIFY(SUCCEEDED(StringCchPrintfW(
-                name, ARRAYSIZE(name), L"Local\\SM0:%lu:%lu:%hs", ::GetCurrentProcessId(), size, staticNameWithVersion)));
+            __WIL_PRIVATE_RETURN_IF_FAILED(StringCchPrintfW(
+                name, ARRAYSIZE(name), L"Local\\SM0:%lu:%lu:%hs", ::GetCurrentProcessId(), size, staticNameWithVersion));
 
             unique_mutex_nothrow mutex;
             mutex.reset(::CreateMutexExW(nullptr, name, 0, MUTEX_ALL_ACCESS));
@@ -298,11 +311,24 @@ namespace details_abi
             RETURN_LAST_ERROR_IF_EXPECTED(!mutex);
             auto lock = mutex.acquire();
 
-            void* pointer = nullptr;
-            __WIL_PRIVATE_RETURN_IF_FAILED(SemaphoreValue::TryGetPointer(name, &pointer));
-            if (pointer)
+            // Retain the handles used to read the value until we verify the record.
+            SemaphoreValue opened;
+            unsigned __int64 value = 0;
+            __WIL_PRIVATE_RETURN_IF_FAILED(SemaphoreValue::TryGetValueInternal(name, sizeof(void*) == 8, &value, nullptr, &opened));
+            if (opened.m_semaphore)
             {
-                *data = reinterpret_cast<ProcessLocalStorageData<T>*>(pointer);
+                if (!value || value > (static_cast<ULONG_PTR>(-1) >> 2))
+                {
+                    return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+                }
+                auto pointer = reinterpret_cast<void*>(static_cast<ULONG_PTR>(value << 2));
+                // A session-wide semaphore is not evidence of ownership by this process.
+                // Keep SM0's layout, and check the live record under its original mutex.
+                if (!IsLocalRecord(pointer, mutex.get(), opened))
+                {
+                    return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+                }
+                *data = static_cast<ProcessLocalStorageData<T>*>(pointer);
                 (*data)->m_refCount = (*data)->m_refCount + 1;
             }
             else
@@ -315,6 +341,92 @@ namespace details_abi
         }
 
     private:
+        static bool IsLocalRecord(void* pointer, HANDLE mutex, const SemaphoreValue& opened) WI_NOEXCEPT
+        {
+            const auto address = reinterpret_cast<ULONG_PTR>(pointer);
+            constexpr size_t size = sizeof(ProcessLocalStorageData<T>);
+            MEMORY_BASIC_INFORMATION memory{};
+            if ((address % MEMORY_ALLOCATION_ALIGNMENT) != 0 ||
+                !::VirtualQuery(pointer, &memory, sizeof(memory)) || memory.State != MEM_COMMIT ||
+                memory.Type != MEM_PRIVATE || (memory.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
+                !(memory.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) ||
+                size > memory.RegionSize - (address - reinterpret_cast<ULONG_PTR>(memory.BaseAddress)))
+            {
+                return false;
+            }
+
+            // Read a snapshot without treating the supplied address as a C++ object.
+            struct Header
+            {
+                long references;
+                HANDLE owner;
+                HANDLE low;
+                HANDLE high;
+            } header{};
+            static_assert(sizeof(Header) == sizeof(HANDLE) * 2 + sizeof(SemaphoreValue), "SM0 header changed");
+#if WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP | WINAPI_PARTITION_SYSTEM)
+            if (!::ReadProcessMemory(::GetCurrentProcess(), pointer, &header, sizeof(header), nullptr))
+            {
+                return false;
+            }
+#else
+            // ReadProcessMemory isn't in the app partition.
+            __try
+            {
+                memcpy(&header, pointer, sizeof(header));
+            }
+            __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH)
+            {
+                return false;
+            }
+#endif
+            if (header.references <= 0 || header.references == LONG_MAX || !header.owner || header.owner == mutex ||
+                !header.low || header.low == opened.m_semaphore.get() ||
+                (sizeof(void*) == 8 ? (!header.high || header.high == opened.m_semaphoreHigh.get()) : header.high != nullptr))
+            {
+                return false;
+            }
+
+            // CompareObjectHandles was added in Windows 10. Resolve it dynamically for downlevel clients.
+            using compare_fn = BOOL(WINAPI*)(HANDLE, HANDLE);
+            auto module = ::GetModuleHandleW(L"kernelbase.dll");
+            auto compare = module ? details::GetProcAddress<compare_fn>(module, "CompareObjectHandles") : nullptr;
+            if (compare)
+            {
+                // A live SM0 allocation owns distinct handles to all of these exact kernel objects.
+                return compare(header.owner, mutex) && compare(header.low, opened.m_semaphore.get()) &&
+                       (!header.high || compare(header.high, opened.m_semaphoreHigh.get())) &&
+                       ::HeapSize(::GetProcessHeap(), 0, pointer) == size;
+            }
+#if WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP | WINAPI_PARTITION_SYSTEM)
+            // On downlevel Windows only, establish block membership by enumeration. Never
+            // pass an unchecked address to HeapSize, even inside an exception filter.
+            DWORD flags = 0;
+            if (!::GetHandleInformation(header.owner, &flags) || !::GetHandleInformation(header.low, &flags) ||
+                (header.high && !::GetHandleInformation(header.high, &flags)))
+            {
+                return false;
+            }
+            const HANDLE heap = ::GetProcessHeap();
+            if (::HeapLock(heap))
+            {
+                PROCESS_HEAP_ENTRY entry{};
+                bool found = false;
+                while (::HeapWalk(heap, &entry))
+                {
+                    if (entry.lpData == pointer && (entry.wFlags & PROCESS_HEAP_ENTRY_BUSY))
+                    {
+                        found = entry.cbData == size;
+                        break;
+                    }
+                }
+                ::HeapUnlock(heap);
+                return found;
+            }
+#endif
+            return false;
+        }
+
         volatile long m_refCount = 1;
         unique_mutex_nothrow m_mutex;
         SemaphoreValue m_value;
@@ -417,7 +529,9 @@ namespace details_abi
         {
             DWORD const threadId = ::GetCurrentThreadId();
             size_t const index = ((threadId >> 2) % ARRAYSIZE(m_hashArray)); // Reduce hash collisions; thread IDs are even.
-            for (auto pNode = m_hashArray[index]; pNode != nullptr; pNode = pNode->pNext)
+            auto head = reinterpret_cast<PVOID volatile*>(m_hashArray + index);
+            auto first = static_cast<Node*>(::InterlockedCompareExchangePointer(head, nullptr, nullptr));
+            for (auto pNode = first; pNode != nullptr; pNode = pNode->pNext)
             {
                 if (pNode->threadId == threadId)
                 {
@@ -431,13 +545,16 @@ namespace details_abi
                 {
                     auto pNew = new (pNewRaw) Node{threadId};
 
-                    Node* pFirst;
-                    do
+                    for (;;)
                     {
-                        pFirst = m_hashArray[index];
-                        pNew->pNext = pFirst;
-                    } while (::InterlockedCompareExchangePointer(reinterpret_cast<PVOID volatile*>(m_hashArray + index), pNew, pFirst) !=
-                             pFirst);
+                        pNew->pNext = first;
+                        auto previous = static_cast<Node*>(::InterlockedCompareExchangePointer(head, pNew, first));
+                        if (previous == first)
+                        {
+                            break;
+                        }
+                        first = previous;
+                    }
 
                     return &pNew->value;
                 }

@@ -178,15 +178,27 @@ namespace details
     protected:
         inline static winrt::slim_mutex s_lock;
 
-        // Allocate under s_lock on first use so globals remain constant-initializable.
-        // A pending rundown must never match a new variable constructed at the same address.
+        // Keep the public variable empty and constant-initializable. Retire the
+        // address-to-ID mapping before async cleanup so a reused address gets a new ID.
         inline static unsigned long long s_nextId{};
-        unsigned long long m_id{};
+        inline static wil::object_without_destructor_on_shutdown<std::unordered_map<const void*, unsigned long long>> s_ids;
 
-        unsigned long long variable_id()
+        unsigned long long id_under_lock() const
+        {
+            auto& ids = s_ids.get();
+            auto it = ids.find(this);
+            return it == ids.end() ? 0 : it->second;
+        }
+
+        unsigned long long variable_id(bool retire = false) const
         {
             auto lock = winrt::slim_lock_guard(s_lock);
-            return m_id;
+            const auto id = id_under_lock();
+            if (retire && id)
+            {
+                s_ids.get().erase(this);
+            }
+            return id;
         }
 
         struct apartment_variable_storage
@@ -266,7 +278,10 @@ namespace details
             const auto isGlobal = details::IsGlobalVariable(this);
             if (!isGlobal)
             {
-                clear_all_apartments_async();
+                if (auto id = variable_id(true))
+                {
+                    clear_all_apartments_async_impl(id);
+                }
             }
 
             if constexpr (leak_action == apartment_variable_leak_action::fail_fast)
@@ -320,7 +335,7 @@ namespace details
                 auto lock = winrt::slim_lock_guard(s_lock);
                 auto variable_storage = ensure_current_apartment_variables();
 
-                auto variable = variable_storage->variables.find(m_id);
+                auto variable = variable_storage->variables.find(id_under_lock());
                 if (variable != variable_storage->variables.end())
                 {
                     return variable->second;
@@ -335,13 +350,14 @@ namespace details
 
             // Another thread in the same apartment, or creator() itself, may have raced with this insertion. In that
             // case, we return the existing object and discard the newly created one.
-            if (!m_id)
+            auto id = id_under_lock();
+            if (!id)
             {
-                ++s_nextId;
-                FAIL_FAST_IF(s_nextId == 0);
-                m_id = s_nextId;
+                id = ++s_nextId;
+                FAIL_FAST_IF(id == 0);
+                s_ids.get().emplace(this, id);
             }
-            return variable_storage->variables.try_emplace(m_id, std::move(value)).first->second;
+            return variable_storage->variables.try_emplace(id, std::move(value)).first->second;
         }
 
         // get pointer to current value or nullptr if no value has been set
@@ -351,7 +367,7 @@ namespace details
 
             if (auto variable_storage = get_current_apartment_variable_storage())
             {
-                auto variable = variable_storage->variables.find(m_id);
+                auto variable = variable_storage->variables.find(id_under_lock());
                 if (variable != variable_storage->variables.end())
                 {
                     return &(variable->second);
@@ -369,7 +385,7 @@ namespace details
                 auto storage = s_apartmentStorage.get().find(test_hook::GetApartmentId());
                 FAIL_FAST_IF(storage == s_apartmentStorage.get().end());
                 auto& variable_storage = storage->second;
-                auto variable = variable_storage.variables.find(m_id);
+                auto variable = variable_storage.variables.find(id_under_lock());
                 FAIL_FAST_IF(variable == variable_storage.variables.end());
                 variable->second.swap(value);
             }

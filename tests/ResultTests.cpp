@@ -76,6 +76,22 @@ TEST_CASE("ResultTests::SemaphoreValue", "[result]")
     REQUIRE(ptr == address);
 }
 
+TEST_CASE("ResultTests::ProcessLocalStorageRejectsUnownedRecord", "[result]")
+{
+    using Record = wil::details_abi::ProcessLocalStorageData<SharedObject>;
+    wchar_t name[MAX_PATH]{};
+    REQUIRE_SUCCEEDED(StringCchPrintfW(
+        name, ARRAYSIZE(name), L"Local\\SM0:%lu:%lu:invalidRecord", GetCurrentProcessId(), static_cast<DWORD>(sizeof(Record))));
+    wil::unique_process_heap_ptr<void> block(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(Record)));
+    REQUIRE(block);
+    wil::details_abi::SemaphoreValue entry;
+    REQUIRE_SUCCEEDED(entry.CreateFromPointer(name, block.get()));
+    Record* value = nullptr;
+    REQUIRE(Record::Acquire("invalidRecord", &value) == HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
+    REQUIRE(value == nullptr);
+    REQUIRE(*static_cast<long*>(block.get()) == 0);
+}
+
 TEST_CASE("ResultTests::ProcessLocalStorage", "[result]")
 {
     // Test process local storage memory and ref-counting

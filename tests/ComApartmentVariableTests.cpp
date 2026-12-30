@@ -127,6 +127,7 @@ static auto fn2()
 
 static wil::apartment_variable<int, wil::apartment_variable_leak_action::ignore, mock_platform> g_v1;
 static wil::apartment_variable<int, wil::apartment_variable_leak_action::ignore> g_v2;
+static_assert(std::is_empty_v<decltype(g_v2)>, "Apartment variable identities must not grow containing classes");
 
 template <typename platform = wil::apartment_variable_platform>
 static void TestApartmentVariableAllMethods()

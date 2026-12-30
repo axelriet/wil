@@ -6224,12 +6224,7 @@ WIL_WARN_DEPRECATED_1612_PRAGMA("IMPLEMENT_TRACELOGGING_CLASS")
         { \
             return TraceLoggingType::Provider(); \
         } \
-        template <typename = void> \
-        void Stop() \
-        { \
-            Stop(S_OK); \
-        } \
-        void Stop(HRESULT hr) \
+        void Stop(HRESULT hr = S_OK) \
         { \
             if (IsStarted()) \
             { \

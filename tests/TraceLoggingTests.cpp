@@ -104,6 +104,10 @@ TEST_CASE("TraceLoggingTests::LargeNamespace", "[tracelogging]")
 #if WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
 TEST_CASE("TraceLoggingTests::ThreadActivityResult", "[tracelogging]")
 {
+    auto stop = &TestProvider::ThreadActivity::Stop;
+    auto successful = TestProvider::ThreadActivity::Start();
+    (successful.*stop)(S_OK);
+    REQUIRE(successful.RecordedResult() == S_OK);
     auto original = TestProvider::ThreadActivity::Start();
     auto activity = wistd::move(original);
     activity.StopWithResult(E_ACCESSDENIED);

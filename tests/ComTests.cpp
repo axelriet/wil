@@ -3022,6 +3022,9 @@ TEST_CASE("COMEnumerator", "[com][enumerator]")
         static_assert(std::is_same_v<muffins_ctad_type::smart_result, wil::com_ptr<IUnknown>>);
         static_assert(std::is_same_v<decltype(*std::declval<muffins_ctad_type>()), wil::com_ptr<IUnknown>&>);
 
+        wil::com_ptr<IEnumUnknown> unknowns;
+        auto legacy = wil::make_range<IEnumUnknown>(unknowns);
+        REQUIRE(legacy.begin() == legacy.end());
         wil::com_ptr<IEnumString> enumString;
         auto range = wil::make_range<wil::unique_cotaskmem_string>(enumString);
         wil::com_ptr_nothrow<IEnumString> nothrowEnum;

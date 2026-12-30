@@ -3350,7 +3350,10 @@ WI_NODISCARD auto make_range(IEnumXxx* enumPtr)
 template <typename TStoredType = void, typename TEnum, typename Policy, typename = wistd::enable_if_t<wil::details::has_next_v<TEnum*>>>
 auto make_range(const wil::com_ptr_t<TEnum, Policy>& enumerable)
 {
-    return wil::make_range<TStoredType>(enumerable.get());
+    // The original smart-pointer overload also accepted an explicit enumerator
+    // interface as its first template argument. Preserve that form for COM callers.
+    using Stored = wistd::conditional_t<wistd::is_same_v<TStoredType, TEnum>, void, TStoredType>;
+    return wil::make_range<Stored>(enumerable.get());
 }
 
 #ifdef __IShellItemArray_INTERFACE_DEFINED__

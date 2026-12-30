@@ -6548,9 +6548,9 @@ inline unique_cotaskmem_string_secure make_cotaskmem_string_secure(_In_ PCWSTR s
 #define __WIL_OLE2_H_
 /// @endcond
 typedef unique_struct<STGMEDIUM, decltype(&::ReleaseStgMedium), ::ReleaseStgMedium> unique_stg_medium;
-struct unique_hglobal_locked
+struct unique_hglobal_locked : public unique_any<void*, decltype(&::GlobalUnlock), ::GlobalUnlock>
 {
-    using pointer = void*;
+    using base = unique_any<void*, decltype(&::GlobalUnlock), ::GlobalUnlock>;
     unique_hglobal_locked() = delete;
 
     explicit unique_hglobal_locked(HGLOBAL global) WI_NOEXCEPT
@@ -6576,7 +6576,7 @@ struct unique_hglobal_locked
 
     void swap(unique_hglobal_locked& other) WI_NOEXCEPT
     {
-        m_lock.swap(other.m_lock);
+        base::swap(other);
         wistd::swap_wil(m_globalMemory, other.m_globalMemory);
     }
 
@@ -6584,23 +6584,13 @@ struct unique_hglobal_locked
     {
         // Acquire before releasing so that resetting to the same movable handle is safe.
         m_globalMemory = global ? ::GlobalLock(global) : nullptr;
-        m_lock.reset(m_globalMemory ? global : nullptr);
+        base::reset(m_globalMemory ? global : nullptr);
     }
 
     HGLOBAL release() WI_NOEXCEPT
     {
         m_globalMemory = nullptr;
-        return m_lock.release();
-    }
-
-    WI_NODISCARD bool is_valid() const WI_NOEXCEPT
-    {
-        return m_globalMemory != nullptr;
-    }
-
-    WI_NODISCARD explicit operator bool() const WI_NOEXCEPT
-    {
-        return is_valid();
+        return base::release();
     }
 
     friend void swap(unique_hglobal_locked& left, unique_hglobal_locked& right) WI_NOEXCEPT
@@ -6610,11 +6600,25 @@ struct unique_hglobal_locked
 
     WI_NODISCARD pointer get() const WI_NOEXCEPT
     {
-        return m_globalMemory;
+        // The public base can also receive an already-locked handle via put() or
+        // addressof(). Resolve the current handle without changing its lock count.
+        auto global = base::get();
+        if (!global || global == m_globalMemory)
+        {
+            return global;
+        }
+        const auto error = ::GetLastError();
+        auto memory = ::GlobalLock(global);
+        if (memory)
+        {
+            ::GlobalUnlock(global);
+        }
+        ::SetLastError(error);
+        return memory;
     }
 
 private:
-    unique_any<HGLOBAL, decltype(&::GlobalUnlock), ::GlobalUnlock> m_lock;
+    // Retain the original layout for callers built with older headers.
     pointer m_globalMemory{};
 };
 

@@ -843,7 +843,9 @@ WI_ODR_PRAGMA("WIL_FreeMemory", "0")
 // family: __R or __RFF) and 'true', and that passes them, as var-args, to the reporter's Report (see the conditional
 // methods of the LOG_XXX_MSG macros). Under clang before C++20, the capture of a structured binding named in a message
 // argument is an extension, whose warning (-Wc++20-extensions, on by default) is silenced inside the message.
-#if (RESULT_LAZY_MESSAGE_ARGUMENTS == 1)
+// PREfast needs the direct overloads to model fail-fast and return postconditions.
+// The code generation pass retains lazy evaluation.
+#if (RESULT_LAZY_MESSAGE_ARGUMENTS == 1) && !defined(_PREFAST_)
 #if defined(__clang__) && defined(__has_warning)
 #if __has_warning("-Wc++20-extensions")
 #define __WI_MSG_ARGS_WARNINGS_S __WI_PUSH_WARNINGS __WI_CLANG_DISABLE_WARNING(-Wc++20-extensions)
@@ -2248,26 +2250,14 @@ namespace details
         const HANDLE processHeap = ::GetProcessHeap();
         const PVOID allocation = ::HeapAlloc(processHeap, flags, size);
 
-        static bool fetchedRtlDisownModuleHeapAllocation = false;
-        static NTSTATUS(__stdcall * pfnRtlDisownModuleHeapAllocation)(HANDLE, PVOID) WI_PFN_NOEXCEPT = nullptr;
-
-        if (pfnRtlDisownModuleHeapAllocation)
+        using disown_fn = NTSTATUS(__stdcall*)(HANDLE, PVOID) WI_PFN_NOEXCEPT;
+        static const auto disown = []() WI_NOEXCEPT -> disown_fn {
+            auto module = ::GetModuleHandleW(L"ntdll.dll");
+            return module ? details::GetProcAddress<disown_fn>(module, "RtlDisownModuleHeapAllocation") : nullptr;
+        }();
+        if (allocation && disown)
         {
-            (void)pfnRtlDisownModuleHeapAllocation(processHeap, allocation);
-        }
-        else if (!fetchedRtlDisownModuleHeapAllocation)
-        {
-            if (auto ntdllModule = ::GetModuleHandleW(L"ntdll.dll"))
-            {
-                pfnRtlDisownModuleHeapAllocation =
-                    details::GetProcAddress<decltype(pfnRtlDisownModuleHeapAllocation)>(ntdllModule, "RtlDisownModuleHeapAllocation");
-            }
-            fetchedRtlDisownModuleHeapAllocation = true;
-
-            if (pfnRtlDisownModuleHeapAllocation)
-            {
-                (void)pfnRtlDisownModuleHeapAllocation(processHeap, allocation);
-            }
+            (void)disown(processHeap, allocation);
         }
 
         return allocation;
@@ -2483,7 +2473,7 @@ namespace details
 
         shared_buffer(shared_buffer const& other) WI_NOEXCEPT : m_pCopy(nullptr), m_size(0)
         {
-            assign(other.m_pCopy, other.m_size);
+            copy_from(other);
         }
 
         shared_buffer(shared_buffer&& other) WI_NOEXCEPT : m_pCopy(other.m_pCopy), m_size(other.m_size)
@@ -2501,7 +2491,7 @@ namespace details
         {
             if (this != wistd::addressof(other))
             {
-                assign(other.m_pCopy, other.m_size);
+                copy_from(other);
             }
             return *this;
         }
@@ -2523,7 +2513,7 @@ namespace details
         {
             if (m_pCopy != nullptr)
             {
-                if (0 == ::InterlockedDecrementRelease(m_pCopy))
+                if (0 == ::InterlockedDecrement(m_pCopy))
                 {
                     WIL_FreeMemory(m_pCopy);
                 }
@@ -2534,29 +2524,7 @@ namespace details
 
         bool create(_In_reads_bytes_opt_(cbData) void const* pData, size_t cbData) WI_NOEXCEPT
         {
-            if (cbData == 0)
-            {
-                reset();
-                return true;
-            }
-
-            if (cbData > static_cast<size_t>(-1) - MEMORY_ALLOCATION_ALIGNMENT)
-            {
-                return false;
-            }
-            long* pCopyRefCount = reinterpret_cast<long*>(WIL_AllocateMemory(MEMORY_ALLOCATION_ALIGNMENT + cbData));
-            if (pCopyRefCount == nullptr)
-            {
-                return false;
-            }
-
-            *pCopyRefCount = 0;
-            if (pData != nullptr)
-            {
-                memcpy_s(payload(pCopyRefCount), cbData, pData, cbData);
-            }
-            assign(pCopyRefCount, cbData);
-            return true;
+            return create_internal(pData, cbData, true);
         }
 
         bool create(size_t cbData) WI_NOEXCEPT
@@ -2564,38 +2532,119 @@ namespace details
             return create(nullptr, cbData);
         }
 
+        // Failure records and exceptions cross DLL boundaries. Older WIL headers expect
+        // their strings immediately after the LONG, with an untagged byte count.
+        bool create_strings(size_t cbData) WI_NOEXCEPT
+        {
+            return create_internal(nullptr, cbData, false);
+        }
+
         WI_NODISCARD void* get(_Out_opt_ size_t* pSize = nullptr) const WI_NOEXCEPT
         {
-            if (pSize != nullptr)
+            auto block = snapshot();
+            if (pSize)
             {
-                *pSize = m_size;
+                *pSize = block ? (m_size & ~aligned_flag) : 0;
             }
-            return (m_pCopy == nullptr) ? nullptr : payload(m_pCopy);
+            return block ? payload(block, (m_size & aligned_flag) != 0) : nullptr;
         }
 
         WI_NODISCARD size_t size() const WI_NOEXCEPT
         {
-            return m_size;
+            return snapshot() ? (m_size & ~aligned_flag) : 0;
         }
 
         WI_NODISCARD explicit operator bool() const WI_NOEXCEPT
         {
-            return (m_pCopy != nullptr);
+            return snapshot() != nullptr;
         }
 
         WI_NODISCARD bool unique() const WI_NOEXCEPT
         {
-            return ((m_pCopy != nullptr) && (::InterlockedCompareExchange(m_pCopy, 0, 0) == 1));
+            auto block = snapshot();
+            return block && ::InterlockedCompareExchange(block, 0, 0) == 1;
+        }
+
+        // Only used to initialize an immutable what() cache. Build and format the
+        // candidate outside the publication window. The losing owner frees its copy.
+        const char* publish_string(shared_buffer&& candidate) WI_NOEXCEPT
+        {
+            if (!candidate || &candidate == this)
+            {
+                return "WIL Exception";
+            }
+            // Claim the empty size first. Publishing the pointer last keeps the
+            // object readable by legacy clients throughout initialization.
+#ifdef _WIN64
+            const bool claimed = ::InterlockedCompareExchange64(
+                reinterpret_cast<volatile LONG64*>(&m_size), static_cast<LONG64>(candidate.m_size), 0) == 0;
+#else
+            const bool claimed = ::InterlockedCompareExchange(
+                reinterpret_cast<volatile LONG*>(&m_size), static_cast<LONG>(candidate.m_size), 0) == 0;
+#endif
+            if (claimed)
+            {
+                ::InterlockedExchangePointer(reinterpret_cast<void* volatile*>(&m_pCopy), candidate.m_pCopy);
+                candidate.m_pCopy = nullptr;
+                candidate.m_size = 0;
+            }
+            // The winner performs no allocation or user calls between the two stores.
+            while (!snapshot())
+            {
+                YieldProcessor();
+            }
+            return static_cast<const char*>(get());
         }
 
     private:
-        static void* payload(long* allocation) WI_NOEXCEPT
+        // Generic buffers require stronger alignment. The high bit is unused for
+        // representable allocation sizes and leaves the two-word object layout intact.
+        static constexpr size_t aligned_flag = (static_cast<size_t>(-1) >> 1) + 1;
+        mutable long* m_pCopy;
+        size_t m_size;
+
+        long* snapshot() const WI_NOEXCEPT
         {
-            return reinterpret_cast<unsigned char*>(allocation) + MEMORY_ALLOCATION_ALIGNMENT;
+            return static_cast<long*>(::InterlockedCompareExchangePointer(
+                reinterpret_cast<void* volatile*>(&m_pCopy), nullptr, nullptr));
         }
 
-        long* m_pCopy; // reference count followed by padding and data
-        size_t m_size; // size of the data from m_pCopy
+        void copy_from(const shared_buffer& other) WI_NOEXCEPT
+        {
+            auto block = other.snapshot();
+            assign(block, block ? other.m_size : 0);
+        }
+
+        static void* payload(long* allocation, bool aligned) WI_NOEXCEPT
+        {
+            return reinterpret_cast<unsigned char*>(allocation) + (aligned ? MEMORY_ALLOCATION_ALIGNMENT : sizeof(long));
+        }
+
+        bool create_internal(_In_reads_bytes_opt_(cbData) void const* pData, size_t cbData, bool aligned) WI_NOEXCEPT
+        {
+            if (cbData == 0)
+            {
+                reset();
+                return true;
+            }
+            const size_t prefix = aligned ? MEMORY_ALLOCATION_ALIGNMENT : sizeof(long);
+            if (cbData > (aligned_flag - 1) - prefix)
+            {
+                return false;
+            }
+            auto block = static_cast<long*>(WIL_AllocateMemory(prefix + cbData));
+            if (!block)
+            {
+                return false;
+            }
+            *block = 0;
+            if (pData)
+            {
+                memcpy_s(payload(block, aligned), cbData, pData, cbData);
+            }
+            assign(block, cbData | (aligned ? aligned_flag : 0));
+            return true;
+        }
 
         void assign(_In_opt_ long* pCopy, size_t cbSize) WI_NOEXCEPT
         {
@@ -3616,6 +3665,27 @@ public:
         SetFailureInfo(other);
     }
 
+    StoredFailureInfo(StoredFailureInfo const&) WI_NOEXCEPT = default;
+    StoredFailureInfo& operator=(StoredFailureInfo const&) WI_NOEXCEPT = default;
+
+    StoredFailureInfo(StoredFailureInfo&& other) WI_NOEXCEPT :
+        m_failureInfo(other.m_failureInfo), m_spStrings(wistd::move(other.m_spStrings))
+    {
+        other.m_failureInfo = {};
+    }
+
+    StoredFailureInfo& operator=(StoredFailureInfo&& other) WI_NOEXCEPT
+    {
+        if (this != &other)
+        {
+            m_failureInfo = other.m_failureInfo;
+            m_spStrings = wistd::move(other.m_spStrings);
+            other.m_failureInfo = {};
+        }
+
+        return *this;
+    }
+
     WI_NODISCARD FailureInfo const& GetFailureInfo() const WI_NOEXCEPT
     {
         return m_failureInfo;
@@ -3623,47 +3693,96 @@ public:
 
     void SetFailureInfo(FailureInfo const& failure) WI_NOEXCEPT
     {
-        m_failureInfo = failure;
-
-        size_t const cbNeed = details::ResultStringSize(failure.pszMessage) + details::ResultStringSize(failure.pszCode) +
-                              details::ResultStringSize(failure.pszFunction) + details::ResultStringSize(failure.pszFile) +
-                              details::ResultStringSize(failure.pszCallContext) + details::ResultStringSize(failure.pszModule) +
-                              details::ResultStringSize(failure.callContextCurrent.contextName) +
-                              details::ResultStringSize(failure.callContextCurrent.contextMessage) +
-                              details::ResultStringSize(failure.callContextOriginating.contextName) +
-                              details::ResultStringSize(failure.callContextOriginating.contextMessage);
-
-        if (!m_spStrings.unique() || (m_spStrings.size() < cbNeed))
+        if (&failure == &m_failureInfo)
         {
-            m_spStrings.reset();
-            m_spStrings.create(cbNeed);
+            return;
+        }
+
+        FailureInfo stored = failure;
+        const size_t sizes[] = {
+            details::ResultStringSize(failure.pszMessage),
+            details::ResultStringSize(failure.pszCode),
+            details::ResultStringSize(failure.pszFunction),
+            details::ResultStringSize(failure.pszFile),
+            details::ResultStringSize(failure.pszCallContext),
+            details::ResultStringSize(failure.pszModule),
+            details::ResultStringSize(failure.callContextCurrent.contextName),
+            details::ResultStringSize(failure.callContextCurrent.contextMessage),
+            details::ResultStringSize(failure.callContextOriginating.contextName),
+            details::ResultStringSize(failure.callContextOriginating.contextMessage)};
+        size_t cbNeed = 0;
+        for (auto bytes : sizes)
+        {
+            if (bytes > static_cast<size_t>(-1) - cbNeed)
+            {
+                cbNeed = static_cast<size_t>(-1); // use the allocation failure path
+                break;
+            }
+            cbNeed += bytes;
+        }
+
+        const auto bufferStart = reinterpret_cast<ULONG_PTR>(m_spStrings.get());
+        const size_t bufferSize = m_spStrings.size();
+        const auto usesStoredString = [bufferStart, bufferSize](const void* string) WI_NOEXCEPT
+        {
+            return (reinterpret_cast<ULONG_PTR>(string) - bufferStart) < bufferSize;
+        };
+
+        details::shared_buffer previousStrings;
+        if (!m_spStrings.unique() || (bufferSize < cbNeed) ||
+            usesStoredString(failure.pszMessage) || usesStoredString(failure.pszCode) ||
+            usesStoredString(failure.pszFunction) || usesStoredString(failure.pszFile) ||
+            usesStoredString(failure.pszCallContext) || usesStoredString(failure.pszModule) ||
+            usesStoredString(failure.callContextCurrent.contextName) ||
+            usesStoredString(failure.callContextCurrent.contextMessage) ||
+            usesStoredString(failure.callContextOriginating.contextName) ||
+            usesStoredString(failure.callContextOriginating.contextMessage))
+        {
+            // The incoming record may still refer to the previous buffer.
+            previousStrings = wistd::move(m_spStrings);
+            m_spStrings.create_strings(cbNeed);
         }
 
         size_t cbAlloc;
         unsigned char* pBuffer = static_cast<unsigned char*>(m_spStrings.get(&cbAlloc));
-        unsigned char* pBufferEnd = (pBuffer != nullptr) ? pBuffer + cbAlloc : nullptr;
 
         if (pBuffer)
         {
-            pBuffer = details::WriteResultString(pBuffer, pBufferEnd, failure.pszMessage, &m_failureInfo.pszMessage);
-            pBuffer = details::WriteResultString(pBuffer, pBufferEnd, failure.pszCode, &m_failureInfo.pszCode);
-            pBuffer = details::WriteResultString(pBuffer, pBufferEnd, failure.pszFunction, &m_failureInfo.pszFunction);
-            pBuffer = details::WriteResultString(pBuffer, pBufferEnd, failure.pszFile, &m_failureInfo.pszFile);
-            pBuffer = details::WriteResultString(pBuffer, pBufferEnd, failure.pszCallContext, &m_failureInfo.pszCallContext);
-            pBuffer = details::WriteResultString(pBuffer, pBufferEnd, failure.pszModule, &m_failureInfo.pszModule);
+            unsigned char* const pBufferEnd = pBuffer + cbAlloc;
+            // Store the wide strings first so their addresses are aligned.
+            pBuffer = details::WriteResultString(pBuffer, pBufferEnd, failure.pszMessage, &stored.pszMessage);
             pBuffer = details::WriteResultString(
-                pBuffer, pBufferEnd, failure.callContextCurrent.contextName, &m_failureInfo.callContextCurrent.contextName);
+                pBuffer, pBufferEnd, failure.callContextCurrent.contextMessage, &stored.callContextCurrent.contextMessage);
             pBuffer = details::WriteResultString(
-                pBuffer, pBufferEnd, failure.callContextCurrent.contextMessage, &m_failureInfo.callContextCurrent.contextMessage);
+                pBuffer, pBufferEnd, failure.callContextOriginating.contextMessage, &stored.callContextOriginating.contextMessage);
+            pBuffer = details::WriteResultString(pBuffer, pBufferEnd, failure.pszCode, &stored.pszCode);
+            pBuffer = details::WriteResultString(pBuffer, pBufferEnd, failure.pszFunction, &stored.pszFunction);
+            pBuffer = details::WriteResultString(pBuffer, pBufferEnd, failure.pszFile, &stored.pszFile);
+            pBuffer = details::WriteResultString(pBuffer, pBufferEnd, failure.pszCallContext, &stored.pszCallContext);
+            pBuffer = details::WriteResultString(pBuffer, pBufferEnd, failure.pszModule, &stored.pszModule);
             pBuffer = details::WriteResultString(
-                pBuffer, pBufferEnd, failure.callContextOriginating.contextName, &m_failureInfo.callContextOriginating.contextName);
+                pBuffer, pBufferEnd, failure.callContextCurrent.contextName, &stored.callContextCurrent.contextName);
             pBuffer = details::WriteResultString(
-                pBuffer, pBufferEnd, failure.callContextOriginating.contextMessage, &m_failureInfo.callContextOriginating.contextMessage);
+                pBuffer, pBufferEnd, failure.callContextOriginating.contextName, &stored.callContextOriginating.contextName);
             ZeroMemory(pBuffer, pBufferEnd - pBuffer);
         }
-    }
+        else
+        {
+            // Without owned storage, do not retain strings from the caller's failure report.
+            stored.pszMessage = nullptr;
+            stored.pszCode = nullptr;
+            stored.pszFunction = nullptr;
+            stored.pszFile = nullptr;
+            stored.pszCallContext = nullptr;
+            stored.pszModule = nullptr;
+            stored.callContextCurrent.contextName = nullptr;
+            stored.callContextCurrent.contextMessage = nullptr;
+            stored.callContextOriginating.contextName = nullptr;
+            stored.callContextOriginating.contextMessage = nullptr;
+        }
 
-    // Relies upon generated copy constructor and assignment operator
+        m_failureInfo = stored;
+    }
 
 private:
     FailureInfo m_failureInfo;
@@ -3725,78 +3844,33 @@ public:
     {
         if (auto cached = m_what.get())
         {
-            return cached;
+            return static_cast<const char*>(cached);
         }
 
         wchar_t message[2048]{};
         GetFailureLogString(message, ARRAYSIZE(message), m_failure.GetFailureInfo());
+        details::shared_buffer candidate;
 #if !defined(NONLS) && !defined(NOAPISET)
         const int len = WideCharToMultiByte(CP_ACP, 0, message, -1, nullptr, 0, nullptr, nullptr);
-        if (len <= 0)
+        if (len <= 0 || !candidate.create_strings(static_cast<size_t>(len)) ||
+            !WideCharToMultiByte(CP_ACP, 0, message, -1, static_cast<char*>(candidate.get()), len, nullptr, nullptr))
         {
             return "WIL Exception";
         }
-        auto buffer = static_cast<char*>(WIL_AllocateMemory(static_cast<size_t>(len)));
-        if (buffer && !WideCharToMultiByte(CP_ACP, 0, message, -1, buffer, len, nullptr, nullptr))
-        {
-            WIL_FreeMemory(buffer);
-            buffer = nullptr;
-        }
 #else
-        auto buffer = static_cast<char*>(WIL_AllocateMemory(1024));
-        if (buffer)
+        if (!candidate.create_strings(1024))
         {
-            wil::details::StringCchPrintfA(buffer, 1024, "%ws", message);
+            return "WIL Exception";
         }
+        wil::details::StringCchPrintfA(static_cast<char*>(candidate.get()), 1024, "%ws", message);
 #endif
-        return buffer ? m_what.publish(buffer) : "WIL Exception";
+        return m_what.publish_string(wistd::move(candidate));
     }
 
-    // Relies upon auto-generated copy constructor and assignment operator
 protected:
     // NOLINTBEGIN(misc-non-private-member-variables-in-classes): Historically part of API and too risky to change
-    StoredFailureInfo m_failure;           //!< The failure information for this exception
-    // Publish only fully formatted messages. Copies build their own cache, so copying
-    // an exception concurrently with what() never reads partially initialized state.
-    struct message_cache
-    {
-        message_cache() = default;
-        message_cache(const message_cache&) WI_NOEXCEPT {}
-        message_cache& operator=(const message_cache&) WI_NOEXCEPT
-        {
-            reset();
-            return *this;
-        }
-        ~message_cache() WI_NOEXCEPT { reset(); }
-
-        void reset() WI_NOEXCEPT
-        {
-            if (value)
-            {
-                WIL_FreeMemory(value);
-                value = nullptr;
-            }
-        }
-
-        const char* get() WI_NOEXCEPT
-        {
-            return static_cast<const char*>(::InterlockedCompareExchangePointer(&value, nullptr, nullptr));
-        }
-
-        const char* publish(char* buffer) WI_NOEXCEPT
-        {
-            auto previous = ::InterlockedCompareExchangePointer(&value, buffer, nullptr);
-            if (previous)
-            {
-                WIL_FreeMemory(buffer);
-                return static_cast<const char*>(previous);
-            }
-            return buffer;
-        }
-
-        void* value = nullptr;
-    };
-    mutable message_cache m_what;
+    StoredFailureInfo m_failure;
+    mutable details::shared_buffer m_what;
     // NOLINTEND(misc-non-private-member-variables-in-classes)
 
     //! Use to produce a custom FailureInfo from an HRESULT (use only when constructing custom exception types).
@@ -6267,7 +6341,7 @@ namespace details
             return status;
         }
 
-#if (RESULT_LAZY_MESSAGE_ARGUMENTS == 1)
+#if (RESULT_LAZY_MESSAGE_ARGUMENTS == 1) && !defined(_PREFAST_)
         // The conditional methods of the LOG_XXX_MSG macros when RESULT_LAZY_MESSAGE_ARGUMENTS is 1. 'format' is the
         // lambda of the macro (see __WI_MSG_ARGS), which the method calls only when the check fails, with a reporter
         // and 'true'. A reporter holds the diagnostics and the value to report. The lambda passes them, and the format
@@ -7170,7 +7244,7 @@ namespace details
             }
         }
 
-#if (RESULT_LAZY_MESSAGE_ARGUMENTS == 1)
+#if (RESULT_LAZY_MESSAGE_ARGUMENTS == 1) && !defined(_PREFAST_)
         // The conditional methods of the FAIL_FAST_XXX_MSG macros when RESULT_LAZY_MESSAGE_ARGUMENTS is 1: see those of the
         // LOG_XXX_MSG macros above. Report does not return (RESULT_NORETURN).
         namespace __RFF_LAZY_NS_NAME
@@ -8066,7 +8140,7 @@ namespace details
             return status;
         }
 
-#if (RESULT_LAZY_MESSAGE_ARGUMENTS == 1)
+#if (RESULT_LAZY_MESSAGE_ARGUMENTS == 1) && !defined(_PREFAST_)
         // The conditional methods of the THROW_XXX_MSG macros when RESULT_LAZY_MESSAGE_ARGUMENTS is 1: see those of the
         // LOG_XXX_MSG macros above. Report does not return (RESULT_NORETURN).
         namespace __R_LAZY_NS_NAME
