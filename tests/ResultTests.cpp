@@ -635,6 +635,7 @@ TEST_CASE("ResultTests::ErrorMacros", "[result]")
 TEST_CASE("ResultTests::MessageArgumentsEvaluatedByDefault", "[result]")
 {
     static_assert(WIL_RESULT_LAZY_MESSAGE_ARGUMENTS == 0, "The default");
+    static_assert(WIL_LOCK_LAZY_MESSAGE_ARGUMENTS == 0, "Independent uses are unlocked by default");
     static_assert(RESULT_LAZY_MESSAGE_ARGUMENTS == WIL_RESULT_LAZY_MESSAGE_ARGUMENTS, "The legacy spelling follows the default");
 
     int evaluations = 0;

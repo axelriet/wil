@@ -107,6 +107,115 @@ With these macros, callers can handle errors in a consistent manner across excep
 
 See [Windows Error Handling Helpers](https://github.com/microsoft/wil/wiki/Error-handling-helpers) for in-depth discussion.
 
+### Lazy message arguments
+
+By default, `LOG_IF_FAILED_MSG(hr, "Request %hs", DescribeRequest(id))` calls `DescribeRequest` even when `hr` indicates success.
+Enable lazy evaluation to skip preparing diagnostics on the successful path.
+This is most useful when checks usually pass and message arguments build strings, query state, or otherwise do significant work.
+
+#### Choosing a mode
+
+| Define | Default | Effect |
+| --- | --- | --- |
+| `WIL_RESULT_LAZY_MESSAGE_ARGUMENTS` | `0` (eager) | With `0`, the format string and its arguments are ordinary function arguments evaluated before the check. With `1`, WIL evaluates them only if the check fails. |
+| `WIL_LOCK_LAZY_MESSAGE_ARGUMENTS` | `0` (unlocked) | With `0`, independent uses may select different modes. With `1`, the linker checks that participating objects use the same mode. The lock can enforce either eager or lazy evaluation. |
+
+Both options take `0` or `1`. Replace a bare `#define WIL_LOCK_LAZY_MESSAGE_ARGUMENTS` with `#define WIL_LOCK_LAZY_MESSAGE_ARGUMENTS 1` to keep the lock enabled.
+Use `#if` to test their values, since WIL defines both options even when disabled.
+Set them in the build configuration or in a common header **before the first direct or indirect WIL include**, including in precompiled headers.
+For example, an application that controls its whole build can opt in and enforce consistency as follows.
+
+```cpp
+#define WIL_RESULT_LAZY_MESSAGE_ARGUMENTS 1
+#define WIL_LOCK_LAZY_MESSAGE_ARGUMENTS 1
+#include <windows.h>
+#include <wil/result.h>
+
+const char* DescribeRequest(unsigned id) noexcept;
+
+HRESULT LogRequestResult(HRESULT hr, unsigned id)
+{
+    return LOG_IF_FAILED_MSG(hr, "Request %hs", DescribeRequest(id));
+}
+```
+
+Here, `LogRequestResult(S_OK, 42)` returns `S_OK` without calling `DescribeRequest`.
+On `E_FAIL`, it calls `DescribeRequest` once, logs the message, and returns `E_FAIL`.
+The former spelling `RESULT_LAZY_MESSAGE_ARGUMENTS` still selects the evaluation mode. If both spellings are defined, their values must agree.
+
+The setting covers the 30 conditional `LOG_*`, `THROW_*`, and `FAIL_FAST_*` macros ending in `_MSG`.
+The checked expression still runs once. Conditional `RETURN_*_MSG` macros already defer their messages.
+Unconditional reporting, such as `LOG_HR_MSG`, is unchanged.
+
+#### Migrating existing code
+
+WIL keeps eager evaluation as the default because changing when an expression runs can change program behavior or prevent existing code from compiling.
+
+* Move required work such as incrementing a counter out of message arguments. In lazy mode those side effects disappear on success.
+  In eager mode the order of evaluation relative to the checked expression is unspecified.
+* Keep diagnostics nonthrowing. An exception from a lazy message argument propagates before WIL reports the failure, even for logging and fail-fast macros.
+  An exception escaping a `noexcept` function terminates the process.
+* For checks that report the Win32 last error, lazy mode saves it immediately after the check and restores it before reporting.
+  In eager mode a message argument can overwrite the error from the checked call.
+* Lazy messages run inside a lambda that captures by reference. Save caller information such as `__func__` or `std::source_location::current()` in a local first, or it can identify the lambda.
+  Store the result of `co_await` or the value of a structured binding to a bit-field in a local before the call.
+  Structured binding captures require C++20 for portability.
+* Use a function body for lazy calls. A capturing lambda cannot appear in a default argument or at namespace scope.
+  Before C++20 it also cannot appear in unevaluated contexts such as `decltype`, `sizeof`, and `noexcept`.
+  This includes assertions that use `sizeof` to check an expression in Release builds.
+
+To keep one call eager in either mode, wrap the **whole conditional macro invocation**.
+For example, this preserves the enclosing function name and evaluates the message even on success.
+
+```cpp
+WIL_EAGER_MESSAGE(LOG_IF_FAILED_MSG(hr, "Failure in %hs", __func__));
+```
+
+#### Keeping translation units consistent
+
+Use the same mode everywhere a shared inline function or template containing these macros is defined.
+Different expansions violate the C++ one-definition rule. Link order can then determine whether a message runs on success.
+The switch changes code at the call site and does not change WIL object layouts or DLL signatures.
+
+For applications that can rebuild all dependencies, enable the lock and rebuild all objects and static libraries together.
+On MSVC-compatible toolchains that support `detect_mismatch`, a single link rejects conflicting locked modes and mixtures of locked and unlocked participating objects.
+The check cannot cover older objects without the marker or separately linked DLLs.
+The lock defaults to off so that independent components can adopt lazy evaluation without coordinating a rebuild of the entire application.
+Library authors should leave the choice to the consuming build and keep shared headers safe in either mode.
+
+#### Measured x64 performance
+
+The following Release microbenchmark compares the two settings on Windows 11 with MSVC 19.52 and clang-cl 22.1, C++17 and `/O2`.
+Each entry shows median nanoseconds per check over 12 runs, **eager to lazy**.
+The mixed case exercised all 30 macros at four sites each. The formatted cases called a helper inside `LOG_IF_FAILED_MSG` to build a request identifier with `sprintf_s`.
+
+| Workload | MSVC x64 | clang-cl x64 |
+| --- | ---: | ---: |
+| All 30 macros, integer argument, all checks pass | 2.04 to 0.23 (8.8x) | 2.27 to 0.21 (10.9x) |
+| Formatted argument, all checks pass | 325.03 to 0.60 | 329.11 to 0.43 |
+| Formatted argument, 1% of checks fail | 356.00 to 10.81 (32.9x) | 347.62 to 10.43 (33.3x) |
+| Formatted argument, all checks fail | 984.55 to 985.84 | 966.94 to 1078.64 |
+
+These are throughput measurements for repeated independent checks. A failing check still prepares and reports its message.
+The largest gains come from skipping work that would otherwise run on every success.
+
+Lazy evaluation adds a lambda at each call site. In C++14 and later, the default inline path combines the check and the message in that lambda.
+`RESULT_INLINE_ERROR_TESTS` and `RESULT_INLINE_ERROR_TESTS_FAIL_FAST` control inlining independently of message evaluation.
+The same workload produced the following build costs.
+Compile time is the change in median wall time over six compilations of one translation unit without a precompiled header.
+Sizes are for the linked executable, excluding external PDBs.
+
+| Build | Compile time vs. eager | EXE size in KiB, eager to lazy |
+| --- | ---: | ---: |
+| MSVC x64 Release | +10.8% | 57 to 56 |
+| clang-cl x64 Release | -1.7% | 63.5 to 61.5 |
+| MSVC x64 Debug | +4.7% | 111.5 to 125 |
+| clang-cl x64 Debug | +5.7% | 104.5 to 115 |
+
+Debug performance can also differ. With `/Od`, the mixed success case took 34% longer with MSVC and 14% less time with clang-cl.
+Results depend on compiler, optimization, diagnostics, and workload.
+Keep the default for unaudited code. For frequently executed checks with expensive diagnostics, audit the call sites, enable lazy evaluation consistently, and measure a representative Release build before adopting it.
+
 ## RoOriginateError Helpers
 
 Wil provides the ability to automatically call RoOriginateError whenever a return-based or exception-based error is encountered by a Wil error-handling macro.

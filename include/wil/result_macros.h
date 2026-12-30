@@ -196,10 +196,10 @@ WI_ODR_PRAGMA("WIL_FreeMemory", "0")
 //      1   - Only when the check fails, after it, as the RETURN_XXX_MSG macros do: an argument that is valid
 //            only in the failure state is never evaluated on success, and a check that passes does not
 //            evaluate its message
-// The default value is '0', with which the macros expand exactly as they always did.  With '1', the macro passes
-// its message in a lambda that captures by reference, which the function called by the macro calls only on
-// failure, and which passes the format string and its arguments on as var-args, as the macro does with '0' (a
-// constant named in an argument is not captured).  In that mode:
+// The default value is '0', with which the macros expand exactly as they always did. With '1', a lambda
+// captures by reference and passes the message as var-args only on failure. For C++14 and later with inline
+// checks enabled, the lambda also performs the check, avoiding a separate function template per call site.
+// Out-of-line checks use a conditional function which calls the lambda on failure. In lazy mode:
 //      * The check is inlined or not as RESULT_INLINE_ERROR_TESTS says, as for the macros without a message.
 //        With RESULT_INLINE_ERROR_TESTS '1', the reported return address is in the function that uses the
 //        macro once the compiler inlines; in builds that do not (such as /Od), it is in the lambda of the macro,
@@ -246,9 +246,11 @@ WI_ODR_PRAGMA("WIL_FreeMemory", "0")
 // decide whether an argument is evaluated, even one that is only valid on failure.
 //
 // WIL_LOCK_LAZY_MESSAGE_ARGUMENTS
-// Define this project-wide before including WIL to require a consistent mode at link time on MSVC-compatible
-// toolchains. Rebuild all objects and static libraries. The check covers participating objects in one link,
-// not older headers or separately linked DLLs. By default, independent uses may still select different modes.
+//      0   - Independent uses may select different modes (default). Shared definitions must still agree.
+//      1   - Require a consistent mode at link time on MSVC-compatible toolchains.
+// Set this project-wide before including WIL. Rebuild all objects and static libraries. Mixing locked and
+// unlocked objects is also a mismatch. The check covers participating objects in one link and cannot
+// check older headers without a marker or separately linked DLLs.
 
 // RESULT_DIAGNOSTICS_LEVEL_FAIL_FAST
 // RESULT_INCLUDE_CALLER_RETURNADDRESS_FAIL_FAST
@@ -298,8 +300,14 @@ WI_ODR_PRAGMA("WIL_FreeMemory", "0")
 #elif RESULT_LAZY_MESSAGE_ARGUMENTS != WIL_RESULT_LAZY_MESSAGE_ARGUMENTS
 #error RESULT_LAZY_MESSAGE_ARGUMENTS and WIL_RESULT_LAZY_MESSAGE_ARGUMENTS must agree
 #endif
+#ifndef WIL_LOCK_LAZY_MESSAGE_ARGUMENTS
+#define WIL_LOCK_LAZY_MESSAGE_ARGUMENTS 0
+#endif
+#if (WIL_LOCK_LAZY_MESSAGE_ARGUMENTS != 0) && (WIL_LOCK_LAZY_MESSAGE_ARGUMENTS != 1)
+#error Invalid value for 'WIL_LOCK_LAZY_MESSAGE_ARGUMENTS'; valid values are 0 and 1
+#endif
 // Keep the original mismatch key so objects compiled before the rename still participate.
-#if !defined(WIL_LOCK_LAZY_MESSAGE_ARGUMENTS)
+#if WIL_LOCK_LAZY_MESSAGE_ARGUMENTS == 0
 WI_ODR_PRAGMA("RESULT_LAZY_MESSAGE_ARGUMENTS", "unlocked")
 #elif WIL_RESULT_LAZY_MESSAGE_ARGUMENTS == 1
 WI_ODR_PRAGMA("RESULT_LAZY_MESSAGE_ARGUMENTS", "1")
@@ -865,7 +873,7 @@ WI_ODR_PRAGMA("RESULT_LAZY_MESSAGE_ARGUMENTS", "0")
 
 // The message of a conditional LOG_XXX_MSG, FAIL_FAST_XXX_MSG or THROW_XXX_MSG macro (see WIL_RESULT_LAZY_MESSAGE_ARGUMENTS
 // above): the format string and its arguments when the setting is 0, as for the other _MSG macros; when it is 1, a
-// lambda that the conditional method calls only when the check fails, with a reporter ('reporter', in the macro's
+// lambda. Out-of-line checks call the lambda only on failure, with a reporter ('reporter', in the macro's
 // family: __R or __RFF) and 'true', and that passes them, as var-args, to the reporter's Report (see the conditional
 // methods of the LOG_XXX_MSG macros). Under clang before C++20, the capture of a structured binding named in a message
 // argument is an extension, whose warning (-Wc++20-extensions, on by default) is silenced inside the message.
@@ -892,6 +900,129 @@ WI_ODR_PRAGMA("RESULT_LAZY_MESSAGE_ARGUMENTS", "0")
 #define __WI_MSG_NOEXCEPT(family, report, fmt, ...)
 #endif
 #define __WI_LAZY_NOEXCEPT(reporter) noexcept(noexcept(format(wistd::declval<const reporter&>(), true)))
+
+#if defined(__cplusplus) && !defined(__WIL_MIN_KERNEL) && (__WI_LIBCPP_STD_VER >= 14)
+#if RESULT_INLINE_ERROR_TESTS == 1
+#define __WI_INLINE_MESSAGE_CHECKS
+#endif
+#if RESULT_INLINE_ERROR_TESTS_FAIL_FAST == 1
+#define __WI_INLINE_FAIL_FAST_MESSAGE_CHECKS
+#endif
+
+namespace wil
+{
+namespace details
+{
+    // Match the two pointer overloads. Snapshot a raw pointer before evaluating the message,
+    // even when the expression passed to the macro is modified by a message argument.
+    // A smart pointer stays borrowed for this full expression and the check returns void.
+    template <typename T, __R_ENABLE_IF_IS_NOT_CLASS(T)>
+    __forceinline T lazy_pointer_arg(T ptr) WI_NOEXCEPT
+    {
+        return ptr;
+    }
+
+    template <typename T, __R_ENABLE_IF_IS_CLASS(T)>
+    __forceinline const T& lazy_pointer_arg(const T& ptr) WI_NOEXCEPT
+    {
+        return ptr;
+    }
+
+    template <typename T, __R_ENABLE_IF_IS_NOT_CLASS(T)>
+    __forceinline T lazy_pointer_result(T ptr) WI_NOEXCEPT
+    {
+        return ptr;
+    }
+
+    template <typename T, __R_ENABLE_IF_IS_CLASS(T)>
+    __forceinline void lazy_pointer_result(const T&) WI_NOEXCEPT
+    {
+    }
+} // namespace details
+} // namespace wil
+
+// Keep the test and message in one immediately invoked lambda. This avoids instantiating
+// a conditional function for every closure. Pass only caller-sensitive diagnostics as
+// arguments. File, line and expression are constants used exclusively on the failure path.
+// Use reserved names so that message arguments still refer to the caller's variables.
+#define __WI_LAZY_PARAMS(family) \
+    family##_IF_CALLERADDRESS(void* __wilCaller family##_COMMA) \
+    family##_IF_FUNCTION(PCSTR __wilFunction family##_COMMA)
+#define __WI_LAZY_ARGS(family) \
+    family##_IF_CALLERADDRESS(_ReturnAddress() family##_COMMA) \
+    family##_IF_FUNCTION(__FUNCTION__ family##_COMMA)
+#define __WI_LAZY_FIELDS(family, expression) \
+    family##_IF_CALLERADDRESS(__wilCaller family##_COMMA) \
+    family##_IF_LINE(__R_LINE_VALUE family##_COMMA) \
+    family##_IF_FILE(__R_FILE_VALUE family##_COMMA) \
+    family##_IF_FUNCTION(__wilFunction family##_COMMA) \
+    family##_IF_CODE(expression family##_COMMA)
+#if __WI_LIBCPP_STD_VER >= 20
+#define __WI_CHECK_NOEXCEPT(family, report, fmt, ...) \
+    noexcept(noexcept(report(__WI_LAZY_FIELDS(family, nullptr) 0, fmt, ##__VA_ARGS__)))
+#else
+#define __WI_CHECK_NOEXCEPT(family, report, fmt, ...)
+#endif
+// Parenthesized parameter and argument lists keep commas inside a single macro argument.
+// Capture the error (in particular GetLastError) before evaluating any message argument.
+// Report is a non-dependent call, including in the generic pointer lambdas.
+#define __WI_LAZY_UNPACK(...) __VA_ARGS__
+#define __WI_LAZY_CHECK(family, reporter, code, params, args, failed, error, result, fmt, ...) \
+    __WI_LAZY_CHECK_IMPL( \
+        family, family##_CALL_INTERNAL_REPORT(family##_LAZY_REPORTER_TYPE(reporter), Report), \
+        code, params, args, failed, error, result, fmt, ##__VA_ARGS__)
+#define __WI_LAZY_CHECK_IMPL(family, report, code, params, args, failed, error, result, fmt, ...) \
+    __WI_MSG_ARGS_WARNINGS_S [&](__WI_LAZY_PARAMS(family) __WI_LAZY_UNPACK params) \
+        __WI_CHECK_NOEXCEPT(family, report, fmt, ##__VA_ARGS__) { \
+        if (failed) __WI_UNLIKELY \
+        { \
+            const auto __wilError = (error); \
+            report(__WI_LAZY_FIELDS(family, code) __wilError, __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__)); \
+        } \
+        return result; \
+    }(__WI_LAZY_ARGS(family) __WI_LAZY_UNPACK args) __WI_MSG_ARGS_WARNINGS_E
+
+#define __WI_LAZY_IF_FAILED(family, reporter, code, hr, fmt, ...) \
+    __WI_LAZY_CHECK(family, reporter, code, (HRESULT __wilValue), \
+        (hr), FAILED(__wilValue), __wilValue, __wilValue, fmt, ##__VA_ARGS__)
+#define __WI_LAZY_IF_WIN32_BOOL_FALSE(family, reporter, code, win32BOOL, fmt, ...) \
+    __WI_LAZY_CHECK(family, reporter, code, (BOOL __wilValue), \
+        (win32BOOL), !__wilValue, ::GetLastError(), __wilValue, fmt, ##__VA_ARGS__)
+#define __WI_LAZY_IF_WIN32_ERROR(family, reporter, code, args, fmt, ...) \
+    __WI_LAZY_CHECK(family, reporter, code, (DWORD __wilValue), \
+        args, FAILED_WIN32(__wilValue), __wilValue, __wilValue, fmt, ##__VA_ARGS__)
+#define __WI_LAZY_IF_NULL_ALLOC(family, reporter, code, ptr, fmt, ...) \
+    __WI_LAZY_CHECK(family, reporter, code, (const auto& __wilValue), \
+        (wil::details::lazy_pointer_arg(ptr)), __wilValue == nullptr, E_OUTOFMEMORY, \
+        wil::details::lazy_pointer_result(__wilValue), fmt, ##__VA_ARGS__)
+#define __WI_LAZY_HR_IF(family, reporter, code, hr, condition, fmt, ...) \
+    __WI_LAZY_CHECK(family, reporter, code, (HRESULT __wilHr, bool __wilValue), \
+        (hr, condition), __wilValue, __wilHr, __wilValue, fmt, ##__VA_ARGS__)
+#define __WI_LAZY_HR_IF_NULL(family, reporter, code, hr, ptr, fmt, ...) \
+    __WI_LAZY_CHECK(family, reporter, code, (HRESULT __wilHr, const auto& __wilValue), \
+        (hr, wil::details::lazy_pointer_arg(ptr)), __wilValue == nullptr, __wilHr, \
+        wil::details::lazy_pointer_result(__wilValue), fmt, ##__VA_ARGS__)
+#define __WI_LAZY_LAST_ERROR_IF(family, reporter, code, condition, fmt, ...) \
+    __WI_LAZY_CHECK(family, reporter, code, (bool __wilValue), \
+        (condition), __wilValue, ::GetLastError(), __wilValue, fmt, ##__VA_ARGS__)
+#define __WI_LAZY_LAST_ERROR_IF_NULL(family, reporter, code, ptr, fmt, ...) \
+    __WI_LAZY_CHECK(family, reporter, code, (const auto& __wilValue), \
+        (wil::details::lazy_pointer_arg(ptr)), __wilValue == nullptr, ::GetLastError(), \
+        wil::details::lazy_pointer_result(__wilValue), fmt, ##__VA_ARGS__)
+#define __WI_LAZY_IF_NTSTATUS_FAILED(family, reporter, code, args, fmt, ...) \
+    __WI_LAZY_CHECK(family, reporter, code, (NTSTATUS __wilValue), \
+        args, FAILED_NTSTATUS(__wilValue), __wilValue, __wilValue, fmt, ##__VA_ARGS__)
+#define __WI_LAZY_IF(family, reporter, code, condition, fmt, ...) \
+    __WI_LAZY_CHECK(family, reporter, code, (bool __wilValue), \
+        (condition), __wilValue, E_UNEXPECTED, __wilValue, fmt, ##__VA_ARGS__)
+#define __WI_LAZY_IF_NULL(family, reporter, code, ptr, fmt, ...) \
+    __WI_LAZY_CHECK(family, reporter, code, (const auto& __wilValue), \
+        (wil::details::lazy_pointer_arg(ptr)), __wilValue == nullptr, E_UNEXPECTED, \
+        wil::details::lazy_pointer_result(__wilValue), fmt, ##__VA_ARGS__)
+#define __WI_LAZY_WIN32_IF(family, reporter, code, win32err, condition, fmt, ...) \
+    __WI_LAZY_CHECK(family, reporter, code, (DWORD __wilWin32, bool __wilValue), \
+        (win32err, condition), __wilValue, __wilWin32, __wilValue, fmt, ##__VA_ARGS__)
+#endif // C++14
 
 // clang-format off
 #define __WI_MSG_ARGS(family, reporter, fmt, ...) \
@@ -1475,6 +1606,26 @@ WI_ODR_PRAGMA("RESULT_LAZY_MESSAGE_ARGUMENTS", "0")
     __R_FN(Log_NtStatusMsg)(__R_INFO(#status) status, __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
 
 // Conditionally logs failures - returns parameter value - logs a var-arg message on failure
+#ifdef __WI_INLINE_MESSAGE_CHECKS
+#define LOG_IF_FAILED_MSG(hr, fmt, ...) \
+    __WI_LAZY_IF_FAILED(__R, _Log_HrMsgLazyReporter, #hr, wil::verify_hresult(hr), fmt, ##__VA_ARGS__)
+#define LOG_IF_WIN32_BOOL_FALSE_MSG(win32BOOL, fmt, ...) \
+    __WI_LAZY_IF_WIN32_BOOL_FALSE(__R, _Log_GetLastErrorMsgLazyReporter, #win32BOOL, wil::verify_BOOL(win32BOOL), fmt, ##__VA_ARGS__)
+#define LOG_IF_WIN32_ERROR_MSG(win32err, fmt, ...) \
+    __WI_LAZY_IF_WIN32_ERROR(__R, _Log_Win32MsgLazyReporter, #win32err, (win32err), fmt, ##__VA_ARGS__)
+#define LOG_IF_NULL_ALLOC_MSG(ptr, fmt, ...) \
+    __WI_LAZY_IF_NULL_ALLOC(__R, _Log_HrMsgLazyReporter, #ptr, (ptr), fmt, ##__VA_ARGS__)
+#define LOG_HR_IF_MSG(hr, condition, fmt, ...) \
+    __WI_LAZY_HR_IF(__R, _Log_HrMsgLazyReporter, #condition, wil::verify_hresult(hr), wil::verify_bool(condition), fmt, ##__VA_ARGS__)
+#define LOG_HR_IF_NULL_MSG(hr, ptr, fmt, ...) \
+    __WI_LAZY_HR_IF_NULL(__R, _Log_HrMsgLazyReporter, #ptr, wil::verify_hresult(hr), (ptr), fmt, ##__VA_ARGS__)
+#define LOG_LAST_ERROR_IF_MSG(condition, fmt, ...) \
+    __WI_LAZY_LAST_ERROR_IF(__R, _Log_GetLastErrorMsgLazyReporter, #condition, wil::verify_bool(condition), fmt, ##__VA_ARGS__)
+#define LOG_LAST_ERROR_IF_NULL_MSG(ptr, fmt, ...) \
+    __WI_LAZY_LAST_ERROR_IF_NULL(__R, _Log_GetLastErrorMsgLazyReporter, #ptr, (ptr), fmt, ##__VA_ARGS__)
+#define LOG_IF_NTSTATUS_FAILED_MSG(status, fmt, ...) \
+    __WI_LAZY_IF_NTSTATUS_FAILED(__R, _Log_NtStatusMsgLazyReporter, #status, (status), fmt, ##__VA_ARGS__)
+#else
 #define LOG_IF_FAILED_MSG(hr, fmt, ...) \
     __R_FN(Log_IfFailedMsg)(__R_INFO(#hr) wil::verify_hresult(hr), __WI_MSG_ARGS(__R, _Log_HrMsgLazyReporter, fmt, ##__VA_ARGS__))
 #define LOG_IF_WIN32_BOOL_FALSE_MSG(win32BOOL, fmt, ...) \
@@ -1496,6 +1647,8 @@ WI_ODR_PRAGMA("RESULT_LAZY_MESSAGE_ARGUMENTS", "0")
     __R_FN(Log_GetLastErrorIfNullMsg)(__R_INFO(#ptr) ptr, __WI_MSG_ARGS(__R, _Log_GetLastErrorMsgLazyReporter, fmt, ##__VA_ARGS__))
 #define LOG_IF_NTSTATUS_FAILED_MSG(status, fmt, ...) \
     __R_FN(Log_IfNtStatusFailedMsg)(__R_INFO(#status) status, __WI_MSG_ARGS(__R, _Log_NtStatusMsgLazyReporter, fmt, ##__VA_ARGS__))
+#endif
+
 
 /// @cond
 #define __WI_COMMA_EXPECTED_HRESULT(e) , wil::verify_hresult(e)
@@ -1540,6 +1693,28 @@ WI_ODR_PRAGMA("RESULT_LAZY_MESSAGE_ARGUMENTS", "0")
     __RFF_FN(FailFast_NtStatusMsg)(__RFF_INFO(#status) status, __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
 
 // Conditionally fail fast failures - returns parameter value - fail fast a var-arg message on failure
+#ifdef __WI_INLINE_FAIL_FAST_MESSAGE_CHECKS
+#define FAIL_FAST_IF_FAILED_MSG(hr, fmt, ...) \
+    __WI_LAZY_IF_FAILED(__RFF, _FailFast_HrMsgLazyReporter, #hr, wil::verify_hresult(hr), fmt, ##__VA_ARGS__)
+#define FAIL_FAST_IF_WIN32_BOOL_FALSE_MSG(win32BOOL, fmt, ...) \
+    __WI_LAZY_IF_WIN32_BOOL_FALSE(__RFF, _FailFast_GetLastErrorMsgLazyReporter, \
+        #win32BOOL, wil::verify_BOOL(win32BOOL), fmt, ##__VA_ARGS__)
+#define FAIL_FAST_IF_WIN32_ERROR_MSG(win32err, fmt, ...) \
+    __WI_LAZY_IF_WIN32_ERROR(__RFF, _FailFast_Win32MsgLazyReporter, #win32err, (win32err), fmt, ##__VA_ARGS__)
+#define FAIL_FAST_IF_NULL_ALLOC_MSG(ptr, fmt, ...) \
+    __WI_LAZY_IF_NULL_ALLOC(__RFF, _FailFast_HrMsgLazyReporter, #ptr, (ptr), fmt, ##__VA_ARGS__)
+#define FAIL_FAST_HR_IF_MSG(hr, condition, fmt, ...) \
+    __WI_LAZY_HR_IF(__RFF, _FailFast_HrMsgLazyReporter, \
+        #condition, wil::verify_hresult(hr), wil::verify_bool(condition), fmt, ##__VA_ARGS__)
+#define FAIL_FAST_HR_IF_NULL_MSG(hr, ptr, fmt, ...) \
+    __WI_LAZY_HR_IF_NULL(__RFF, _FailFast_HrMsgLazyReporter, #ptr, wil::verify_hresult(hr), (ptr), fmt, ##__VA_ARGS__)
+#define FAIL_FAST_LAST_ERROR_IF_MSG(condition, fmt, ...) \
+    __WI_LAZY_LAST_ERROR_IF(__RFF, _FailFast_GetLastErrorMsgLazyReporter, #condition, wil::verify_bool(condition), fmt, ##__VA_ARGS__)
+#define FAIL_FAST_LAST_ERROR_IF_NULL_MSG(ptr, fmt, ...) \
+    __WI_LAZY_LAST_ERROR_IF_NULL(__RFF, _FailFast_GetLastErrorMsgLazyReporter, #ptr, (ptr), fmt, ##__VA_ARGS__)
+#define FAIL_FAST_IF_NTSTATUS_FAILED_MSG(status, fmt, ...) \
+    __WI_LAZY_IF_NTSTATUS_FAILED(__RFF, _FailFast_NtStatusMsgLazyReporter, #status, (status), fmt, ##__VA_ARGS__)
+#else
 #define FAIL_FAST_IF_FAILED_MSG(hr, fmt, ...) \
     __RFF_FN(FailFast_IfFailedMsg)( \
         __RFF_INFO(#hr) wil::verify_hresult(hr), __WI_MSG_ARGS(__RFF, _FailFast_HrMsgLazyReporter, fmt, ##__VA_ARGS__))
@@ -1568,6 +1743,8 @@ WI_ODR_PRAGMA("RESULT_LAZY_MESSAGE_ARGUMENTS", "0")
 #define FAIL_FAST_IF_NTSTATUS_FAILED_MSG(status, fmt, ...) \
     __RFF_FN(FailFast_IfNtStatusFailedMsg)( \
         __RFF_INFO(#status) status, __WI_MSG_ARGS(__RFF, _FailFast_NtStatusMsgLazyReporter, fmt, ##__VA_ARGS__))
+#endif
+
 
 // Always fail fast a known failure
 #ifndef FAIL_FAST
@@ -1582,11 +1759,19 @@ WI_ODR_PRAGMA("RESULT_LAZY_MESSAGE_ARGUMENTS", "0")
 #define FAIL_FAST_MSG(fmt, ...) __RFF_FN(FailFast_UnexpectedMsg)(__RFF_INFO(nullptr) __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
 
 // Conditionally fail fast failures - returns parameter value - fail fast a var-arg message on failure
+#ifdef __WI_INLINE_FAIL_FAST_MESSAGE_CHECKS
+#define FAIL_FAST_IF_MSG(condition, fmt, ...) \
+    __WI_LAZY_IF(__RFF, _FailFast_HrMsgLazyReporter, #condition, wil::verify_bool(condition), fmt, ##__VA_ARGS__)
+#define FAIL_FAST_IF_NULL_MSG(ptr, fmt, ...) \
+    __WI_LAZY_IF_NULL(__RFF, _FailFast_HrMsgLazyReporter, #ptr, (ptr), fmt, ##__VA_ARGS__)
+#else
 #define FAIL_FAST_IF_MSG(condition, fmt, ...) \
     __RFF_FN(FailFast_IfMsg)( \
         __RFF_INFO(#condition) wil::verify_bool(condition), __WI_MSG_ARGS(__RFF, _FailFast_HrMsgLazyReporter, fmt, ##__VA_ARGS__))
 #define FAIL_FAST_IF_NULL_MSG(ptr, fmt, ...) \
     __RFF_FN(FailFast_IfNullMsg)(__RFF_INFO(#ptr) ptr, __WI_MSG_ARGS(__RFF, _FailFast_HrMsgLazyReporter, fmt, ##__VA_ARGS__))
+#endif
+
 
 // Immediate fail fast (no telemetry - use rarely / only when *already* in an undefined state)
 #define FAIL_FAST_IMMEDIATE() __RFF_FN(FailFastImmediate_Unexpected)()
@@ -1665,6 +1850,29 @@ WI_ODR_PRAGMA("RESULT_LAZY_MESSAGE_ARGUMENTS", "0")
     __R_FN(Throw_NtStatusMsg)(__R_INFO(#status) status, __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
 
 // Conditionally throw failures - returns parameter value - throw a var-arg message on failure
+#ifdef __WI_INLINE_MESSAGE_CHECKS
+#define THROW_IF_FAILED_MSG(hr, fmt, ...) \
+    __WI_LAZY_IF_FAILED(__R, _Throw_HrMsgLazyReporter, #hr, wil::verify_hresult(hr), fmt, ##__VA_ARGS__)
+#define THROW_IF_WIN32_BOOL_FALSE_MSG(win32BOOL, fmt, ...) \
+    __WI_LAZY_IF_WIN32_BOOL_FALSE(__R, _Throw_GetLastErrorMsgLazyReporter, #win32BOOL, wil::verify_BOOL(win32BOOL), fmt, ##__VA_ARGS__)
+#define THROW_IF_WIN32_ERROR_MSG(win32err, fmt, ...) \
+    __WI_LAZY_IF_WIN32_ERROR(__R, _Throw_Win32MsgLazyReporter, #win32err, (win32err), fmt, ##__VA_ARGS__)
+#define THROW_IF_NULL_ALLOC_MSG(ptr, fmt, ...) \
+    __WI_LAZY_IF_NULL_ALLOC(__R, _Throw_HrMsgLazyReporter, #ptr, (ptr), fmt, ##__VA_ARGS__)
+#define THROW_HR_IF_MSG(hr, condition, fmt, ...) \
+    __WI_LAZY_HR_IF(__R, _Throw_HrMsgLazyReporter, #condition, wil::verify_hresult(hr), wil::verify_bool(condition), fmt, ##__VA_ARGS__)
+#define THROW_HR_IF_NULL_MSG(hr, ptr, fmt, ...) \
+    __WI_LAZY_HR_IF_NULL(__R, _Throw_HrMsgLazyReporter, #ptr, wil::verify_hresult(hr), (ptr), fmt, ##__VA_ARGS__)
+#define THROW_WIN32_IF_MSG(win32err, condition, fmt, ...) \
+    __WI_LAZY_WIN32_IF(__R, _Throw_Win32MsgLazyReporter, \
+        #condition, wil::verify_win32(win32err), wil::verify_bool(condition), fmt, ##__VA_ARGS__)
+#define THROW_LAST_ERROR_IF_MSG(condition, fmt, ...) \
+    __WI_LAZY_LAST_ERROR_IF(__R, _Throw_GetLastErrorMsgLazyReporter, #condition, wil::verify_bool(condition), fmt, ##__VA_ARGS__)
+#define THROW_LAST_ERROR_IF_NULL_MSG(ptr, fmt, ...) \
+    __WI_LAZY_LAST_ERROR_IF_NULL(__R, _Throw_GetLastErrorMsgLazyReporter, #ptr, (ptr), fmt, ##__VA_ARGS__)
+#define THROW_IF_NTSTATUS_FAILED_MSG(status, fmt, ...) \
+    __WI_LAZY_IF_NTSTATUS_FAILED(__R, _Throw_NtStatusMsgLazyReporter, #status, (status), fmt, ##__VA_ARGS__)
+#else
 #define THROW_IF_FAILED_MSG(hr, fmt, ...) \
     __R_FN(Throw_IfFailedMsg)(__R_INFO(#hr) wil::verify_hresult(hr), __WI_MSG_ARGS(__R, _Throw_HrMsgLazyReporter, fmt, ##__VA_ARGS__))
 #define THROW_IF_WIN32_BOOL_FALSE_MSG(win32BOOL, fmt, ...) \
@@ -1693,6 +1901,8 @@ WI_ODR_PRAGMA("RESULT_LAZY_MESSAGE_ARGUMENTS", "0")
     __R_FN(Throw_GetLastErrorIfNullMsg)(__R_INFO(#ptr) ptr, __WI_MSG_ARGS(__R, _Throw_GetLastErrorMsgLazyReporter, fmt, ##__VA_ARGS__))
 #define THROW_IF_NTSTATUS_FAILED_MSG(status, fmt, ...) \
     __R_FN(Throw_IfNtStatusFailedMsg)(__R_INFO(#status) status, __WI_MSG_ARGS(__R, _Throw_NtStatusMsgLazyReporter, fmt, ##__VA_ARGS__))
+#endif
+
 
 //*****************************************************************************
 // Macros to catch and convert exceptions on failure
@@ -6454,7 +6664,7 @@ namespace details
         }
 
 #if (WIL_RESULT_LAZY_MESSAGE_ARGUMENTS == 1) && !defined(_PREFAST_)
-        // The conditional methods of the LOG_XXX_MSG macros when WIL_RESULT_LAZY_MESSAGE_ARGUMENTS is 1. 'format' is the
+        // The LOG_XXX_MSG reporters are shared with inline checks. For the conditional methods below, 'format' is the
         // lambda of the macro (see __WI_MSG_ARGS), which the method calls only when the check fails, with a reporter
         // and 'true'. A reporter holds the diagnostics and the value to report. The lambda passes them, and the format
         // string and its arguments as var-args, to the reporter's Report, which passes them on, as the var-arg
@@ -6465,8 +6675,8 @@ namespace details
         // lambda (and so in the function that uses the macro, once the lambda is inlined). Once the lambda is inlined,
         // the reporter is gone: its fields are passed as arguments, as they are to the internal methods.
         //
-        // The macro names the type of the reporter, so that its lambda is not generic: in a generic lambda, the call
-        // to Report would be a dependent call, which MSVC 19.51 does not compile (C1001, an internal compiler error)
+        // Name the reporter type explicitly even in generic pointer lambdas. A call
+        // to Report dependent on the lambda parameter can trigger MSVC 19.51 C1001
         // when it names a constexpr pointer that the lambda cannot capture. With RESULT_DIAGNOSTICS_LEVEL 1 and
         // RESULT_INLINE_ERROR_TESTS 1, Report is a template, so that each use of a macro calls a function of its own,
         // as it does an internal method. The lambda tests its second parameter, always true, so that it is not a

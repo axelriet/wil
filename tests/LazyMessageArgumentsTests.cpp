@@ -3,6 +3,8 @@
 // The conditional XXX_MSG macros with WIL_RESULT_LAZY_MESSAGE_ARGUMENTS set to 1; ResultTests.cpp tests the default (0). The
 // two modes can coexist here because no shared definition depends on the setting.
 #define WIL_RESULT_LAZY_MESSAGE_ARGUMENTS 1
+// Explicit 0 must link with the implicit default in the other translation units.
+#define WIL_LOCK_LAZY_MESSAGE_ARGUMENTS 0
 
 #include <wil/result.h>
 
@@ -441,6 +443,45 @@ void LogPack(Args... args)
 }
 } // namespace
 
+TEST_CASE("LazyMessageArgumentsTests::PointerSnapshot", "[result]")
+{
+    FailureCapture capture;
+    int value = 42;
+    int* pointer = nullptr;
+    const auto update = [&] {
+        pointer = &value;
+        return value;
+    };
+    int* result = LOG_HR_IF_NULL_MSG(E_POINTER, pointer, "value %d", update());
+    REQUIRE(result == nullptr);
+    REQUIRE(pointer == &value);
+    REQUIRE(capture.count == 1);
+    REQUIRE(capture.hr == E_POINTER);
+    REQUIRE(wcscmp(capture.message, L"value 42") == 0);
+
+    int array[] = {1, 2};
+    REQUIRE(LOG_IF_NULL_ALLOC_MSG(array, "array") == &array[0]);
+    std::unique_ptr<int> smart;
+    LOG_IF_NULL_ALLOC_MSG(smart, "smart pointer");
+    REQUIRE(capture.count == 2);
+    REQUIRE(capture.hr == E_OUTOFMEMORY);
+
+    // The checked expression can expand to a template with a comma.
+#define WIL_TEST_LAZY_HR wistd::conditional_t<true, HRESULT, int>{S_FALSE}
+    const auto status = LOG_IF_FAILED_MSG(WIL_TEST_LAZY_HR, "template");
+#undef WIL_TEST_LAZY_HR
+    REQUIRE(status == S_FALSE);
+
+#define WIL_TEST_LAZY_WIN32 wistd::conditional_t<true, DWORD, int>{ERROR_SUCCESS}
+#define WIL_TEST_LAZY_PTR static_cast<wistd::conditional_t<true, int, char>*>(&value)
+    const auto error = LOG_IF_WIN32_ERROR_MSG(WIL_TEST_LAZY_WIN32, "template");
+    const auto address = LOG_IF_NULL_ALLOC_MSG(WIL_TEST_LAZY_PTR, "template");
+#undef WIL_TEST_LAZY_PTR
+#undef WIL_TEST_LAZY_WIN32
+    REQUIRE(error == ERROR_SUCCESS);
+    REQUIRE(address == &value);
+}
+
 TEST_CASE("LazyMessageArgumentsTests::ArgumentKinds", "[result]")
 {
     FailureCapture capture;
@@ -487,6 +528,7 @@ int LogConstantsFromNestedScopes()
     int reported = 0;
 
     auto captureless = [](HRESULT hr) {
+        LOG_IF_NULL_ALLOC_MSG(&hr, "%hs after %d retries", name, retries);
         return LOG_IF_FAILED_MSG(hr, "%hs after %d retries", name, retries);
     };
     reported += FAILED(captureless(E_FAIL)) ? 1 : 0;
