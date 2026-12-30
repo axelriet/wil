@@ -203,14 +203,14 @@ Lazy evaluation adds a lambda at each call site. In C++14 and later, the default
 `RESULT_INLINE_ERROR_TESTS` and `RESULT_INLINE_ERROR_TESTS_FAIL_FAST` control inlining independently of message evaluation.
 The same workload produced the following build costs.
 Compile time is the change in median wall time over six compilations of one translation unit without a precompiled header.
-Sizes are for the linked executable, excluding external PDBs.
+Sizes are for the linked executable, excluding external PDBs. The size measurements include a subsequent fix to isolate pointer comparisons from caller overloads. Timings predate that fix.
 
 | Build | Compile time vs. eager | EXE size in KiB, eager to lazy |
 | --- | ---: | ---: |
 | MSVC x64 Release | +10.8% | 57 to 56 |
 | clang-cl x64 Release | -1.7% | 63.5 to 61.5 |
-| MSVC x64 Debug | +4.7% | 111.5 to 125 |
-| clang-cl x64 Debug | +5.7% | 104.5 to 115 |
+| MSVC x64 Debug | +4.7% | 111.5 to 125.5 |
+| clang-cl x64 Debug | +5.7% | 104.5 to 116.5 |
 
 Debug performance can also differ. With `/Od`, the mixed success case took 34% longer with MSVC and 14% less time with clang-cl.
 Results depend on compiler, optimization, diagnostics, and workload.

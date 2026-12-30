@@ -15,31 +15,35 @@
 #define __WIL_CPPWINRT_HELPERS_DEFINED
 
 #include <atomic>
+#include <utility>
 
 /// @cond
-namespace wil::details
+namespace wil
 {
-struct dispatcher_RunAsync
+namespace details
 {
-    template <typename Dispatcher, typename... Args>
-    static void Schedule(Dispatcher const& dispatcher, Args&&... args)
+    struct dispatcher_RunAsync
     {
-        dispatcher.RunAsync(std::forward<Args>(args)...);
-    }
-};
+        template <typename Dispatcher, typename... Args>
+        static void Schedule(Dispatcher const& dispatcher, Args&&... args)
+        {
+            dispatcher.RunAsync(std::forward<Args>(args)...);
+        }
+    };
 
-struct dispatcher_TryEnqueue
-{
-    template <typename Dispatcher, typename... Args>
-    static void Schedule(Dispatcher const& dispatcher, Args&&... args)
+    struct dispatcher_TryEnqueue
     {
-        dispatcher.TryEnqueue(std::forward<Args>(args)...);
-    }
-};
+        template <typename Dispatcher, typename... Args>
+        static void Schedule(Dispatcher const& dispatcher, Args&&... args)
+        {
+            dispatcher.TryEnqueue(std::forward<Args>(args)...);
+        }
+    };
 
-template <typename Dispatcher>
-struct dispatcher_traits;
-} // namespace wil::details
+    template <typename Dispatcher>
+    struct dispatcher_traits;
+} // namespace details
+} // namespace wil
 
 #if defined(_RESUMABLE_FUNCTIONS_SUPPORTED)
 #include <experimental/coroutine>
@@ -60,9 +64,15 @@ using coroutine_handle = std::coroutine_handle<T>;
 #endif // __cpp_impl_coroutine
 /// @endcond
 
-#if defined(_RESUMABLE_FUNCTIONS_SUPPORTED) || \
-    (defined(__cpp_impl_coroutine) && defined(__cpp_lib_coroutine) && (__cpp_lib_coroutine >= 201902L))
+#endif // __WIL_CPPWINRT_HELPERS_DEFINED
+
+// resume_foreground needs winrt::hresult_error. Like the dispatcher specializations
+// below, enable it on a later include if the projection has not been loaded yet.
+#if !defined(__WIL_CPPWINRT_RESUME_FOREGROUND_DEFINED) && (defined(WINRT_BASE_H) || defined(CPPWINRT_VERSION)) && \
+    (defined(_RESUMABLE_FUNCTIONS_SUPPORTED) || \
+     (defined(__cpp_impl_coroutine) && defined(__cpp_lib_coroutine) && (__cpp_lib_coroutine >= 201902L)))
 /// @cond
+#define __WIL_CPPWINRT_RESUME_FOREGROUND_DEFINED
 namespace wil::details
 {
 struct dispatched_handler_state
@@ -166,9 +176,7 @@ template <typename Dispatcher>
     return awaitable{dispatcher, priority};
 }
 } // namespace wil
-#endif // Coroutines are supported
-
-#endif // __WIL_CPPWINRT_HELPERS_DEFINED
+#endif // C++/WinRT and coroutines are supported
 
 /// @cond
 #if defined(WINRT_Windows_UI_Core_H) && !defined(__WIL_CPPWINRT_WINDOWS_UI_CORE_HELPERS)

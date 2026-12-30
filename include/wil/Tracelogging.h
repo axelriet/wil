@@ -30,6 +30,7 @@
 #include <wil/result.h>
 #endif
 #undef RESOURCE_SUPPRESS_STL
+#include <wchar.h>
 #include <winmeta.h>
 #include <TraceLoggingProvider.h>
 #include <TraceLoggingActivity.h>

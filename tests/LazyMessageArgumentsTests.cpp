@@ -25,6 +25,7 @@ struct FailureCapture final : wil::details::IFailureCallback
     HRESULT hr = S_OK;
     wchar_t message[256] = {};
     unsigned int line = 0;
+    bool hasFile = false;
     char function[256] = {};
     void* returnAddress = nullptr;
     wil::details::ThreadFailureCallbackHolder holder{this};
@@ -35,6 +36,7 @@ struct FailureCapture final : wil::details::IFailureCallback
         hr = failure.hr;
         wcscpy_s(message, (failure.pszMessage != nullptr) ? failure.pszMessage : L"");
         line = failure.uLineNumber;
+        hasFile = failure.pszFile != nullptr && *failure.pszFile != '\0';
         strcpy_s(function, (failure.pszFunction != nullptr) ? failure.pszFunction : "");
         returnAddress = failure.returnAddress;
         return false;
@@ -243,6 +245,9 @@ TEST_CASE("LazyMessageArgumentsTests::EvaluatedOnceOnFailure", "[result]")
     REQUIRE(capture.hr == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED));
 
     REQUIRE_ERROR(FAIL_FAST_IF_MSG(true, "%d", Counted(10)));
+    const unsigned int failFastLine = __LINE__ - 1;
+    REQUIRE(capture.line == ((RESULT_DIAGNOSTICS_LEVEL_FAIL_FAST >= 2) ? failFastLine : 0u));
+    REQUIRE(capture.hasFile == (RESULT_DIAGNOSTICS_LEVEL_FAIL_FAST >= 3));
     REQUIRE(capture.count == 5);
     REQUIRE(capture.hr == E_UNEXPECTED);
     REQUIRE(wcscmp(capture.message, L"10") == 0);
@@ -442,6 +447,54 @@ void LogPack(Args... args)
     LOG_IF_FAILED_MSG(E_FAIL, "pack %d %d", args...);
 }
 } // namespace
+
+namespace
+{
+namespace resource
+{
+    struct Handle
+    {
+        friend bool operator==(const Handle&, decltype(nullptr)) noexcept
+        {
+            return true;
+        }
+    };
+}
+
+namespace caller
+{
+    // Neither these aliases nor this unrelated overload should participate in WIL's checks.
+    using HRESULT = unsigned long;
+    using NTSTATUS = unsigned long;
+    using BOOL = bool;
+    using DWORD = unsigned short;
+    using PCSTR = const wchar_t*;
+    bool operator==(const resource::Handle&, decltype(nullptr)) = delete;
+
+    void CheckFailures()
+    {
+        FailureCapture capture;
+        const ::HRESULT hr = -1;
+        const ::NTSTATUS status = -1;
+        const ::DWORD error = 0x10000;
+        REQUIRE(LOG_IF_FAILED_MSG(hr, "hr") == hr);
+        REQUIRE(capture.count == 1);
+        REQUIRE(LOG_IF_NTSTATUS_FAILED_MSG(status, "status") == status);
+        REQUIRE(capture.count == 2);
+        REQUIRE(LOG_IF_WIN32_ERROR_MSG(error, "error") == error);
+        REQUIRE(capture.count == 3);
+        REQUIRE(LOG_IF_WIN32_BOOL_FALSE_MSG(2, "success") == 2);
+        LOG_IF_NULL_ALLOC_MSG(resource::Handle{}, "handle");
+        REQUIRE(capture.count == 4);
+        REQUIRE(capture.hr == static_cast<::HRESULT>(E_OUTOFMEMORY));
+    }
+}
+} // namespace
+
+TEST_CASE("LazyMessageArgumentsTests::CallerScope", "[result]")
+{
+    caller::CheckFailures();
+}
 
 TEST_CASE("LazyMessageArgumentsTests::PointerSnapshot", "[result]")
 {

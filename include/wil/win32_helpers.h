@@ -13,6 +13,10 @@
 #ifndef __WIL_WIN32_HELPERS_INCLUDED
 #define __WIL_WIN32_HELPERS_INCLUDED
 
+// The SDK leaf headers need the target architecture and Windows types set up first.
+#ifndef _WINDEF_
+#include <windows.h>
+#endif
 #include <minwindef.h>    // FILETIME, HINSTANCE
 #include <sysinfoapi.h>   // GetSystemTimeAsFileTime
 #include <libloaderapi.h> // GetProcAddress

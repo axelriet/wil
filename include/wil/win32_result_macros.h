@@ -206,7 +206,9 @@ _Always_(_Post_satisfies_(return > 0)) __declspec(noinline) inline long Win32Err
 }
 
 /// @cond
-namespace details::__R_NS_NAME
+namespace details
+{
+namespace __R_NS_NAME
 {
 #ifdef WIL_ENABLE_EXCEPTIONS
     __R_DIRECT_METHOD(long, Win32_Return_CaughtException)(__R_DIRECT_FN_PARAMS_ONLY) WI_NOEXCEPT
@@ -221,7 +223,8 @@ namespace details::__R_NS_NAME
         __R_FN_LOCALS;
         return __WIN32_FROM_HRESULT(wil::details::ReportFailure_GetLastErrorHr<FailureType::Return>(__R_DIRECT_FN_CALL_ONLY));
     }
-} // namespace details::__R_NS_NAME
+} // namespace __R_NS_NAME
+} // namespace details
 /// @endcond
 } // namespace wil
 

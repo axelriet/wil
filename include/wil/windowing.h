@@ -11,6 +11,10 @@
 #ifndef __WIL_WINDOWING_INCLUDED
 #define __WIL_WINDOWING_INCLUDED
 
+// The SDK leaf headers need the target architecture and Windows types set up first.
+#ifndef _WINDEF_
+#include <windows.h>
+#endif
 #include <WinUser.h>
 #include <exception>
 #include <memory>

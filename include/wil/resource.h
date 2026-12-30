@@ -1246,18 +1246,12 @@ public:
         {
             reset_array(ElementDeleter());
 
-            // If the deleter has overloads that can accept either just the pointer, or the pointer and size, we prioritize the
-            // pointer-only version, since that is the version we initially supported. And if we can't invoke it with either
-            // parameter set, we'll allow the compiler to still try to invoke the pointer-only version and cause it to emit an
-            // error message that will tell the developer what the mismatch is.
-            if constexpr (wistd::is_invocable_v<ArrayDeleter, pointer> || !wistd::is_invocable_v<ArrayDeleter, pointer, size_type>)
-            {
-                ArrayDeleter()(m_ptr);
-            }
-            else
-            {
-                ArrayDeleter()(m_ptr, m_size);
-            }
+            // Use the C++14-compatible trait behind wistd::is_invocable_v. Prefer the original
+            // pointer-only call when both forms work. Also try it when neither probe succeeds,
+            // since a deleter taking pointer& can bind to m_ptr but not to the probe's rvalue.
+            using pass_size = wistd::bool_constant<
+                !wistd::__invokable<ArrayDeleter, pointer>::value && wistd::__invokable<ArrayDeleter, pointer, size_type>::value>;
+            delete_array<ArrayDeleter>(pass_size{});
 
             m_ptr = nullptr;
             m_size = size_type{};
@@ -1338,6 +1332,19 @@ public:
 private:
     pointer m_ptr = nullptr;
     size_type m_size{};
+
+    // Keep these as member templates so explicit class instantiation only needs the selected call.
+    template <typename Deleter>
+    void delete_array(wistd::false_type) WI_NOEXCEPT
+    {
+        Deleter()(m_ptr);
+    }
+
+    template <typename Deleter>
+    void delete_array(wistd::true_type) WI_NOEXCEPT
+    {
+        Deleter()(m_ptr, m_size);
+    }
 
     void reset_array(const empty_deleter&)
     {
@@ -2668,7 +2675,8 @@ namespace details
     {
         static void Destroy(_In_ PTP_TIMER threadpoolTimer) WI_NOEXCEPT
         {
-            static_assert(cancellationBehavior != PendingCallbackCancellationBehavior::NoWait); // Handled by partial specialization
+            static_assert(
+                cancellationBehavior != PendingCallbackCancellationBehavior::NoWait, "NoWait must use the nonblocking specialization");
             threadpool_t::SetThreadpoolTimer(threadpoolTimer, nullptr, 0, 0);
             threadpool_t::WaitForThreadpoolTimerCallbacks(
                 threadpoolTimer, (cancellationBehavior == PendingCallbackCancellationBehavior::Cancel));

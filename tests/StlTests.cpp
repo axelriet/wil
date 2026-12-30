@@ -168,6 +168,13 @@ TEST_CASE("StlTests::TestBSTR literal", "[stl][bstr]")
         REQUIRE(SysStringLen(empty_literal) == 0);
         REQUIRE(empty_literal != nullptr);
         REQUIRE(wcslen(empty_literal) == 0);
+
+        constexpr BSTR embedded = L"a\0b"_bstr;
+        REQUIRE(SysStringLen(embedded) == 3);
+        REQUIRE(SysStringByteLen(embedded) == 3 * sizeof(wchar_t));
+        REQUIRE(embedded[1] == L'\0');
+        REQUIRE(embedded[2] == L'b');
+        REQUIRE(embedded[3] == L'\0');
     }
 #endif
 }

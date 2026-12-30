@@ -157,7 +157,10 @@ namespace network
     //
 
     // declaring char-arrays large enough for any IPv4 or IPv6 address + optional fields
-    static_assert(INET6_ADDRSTRLEN > INET_ADDRSTRLEN);
+    static_assert(INET6_ADDRSTRLEN > INET_ADDRSTRLEN, "The IPv6 address buffer must also fit an IPv4 address");
+    static_assert(
+        FIELD_OFFSET(SOCKADDR_INET, Ipv4.sin_port) == FIELD_OFFSET(SOCKADDR_INET, Ipv6.sin6_port),
+        "IPv4 and IPv6 ports must share the same offset in SOCKADDR_INET");
     using socket_address_wstring = WCHAR[INET6_ADDRSTRLEN];
     using socket_address_string = CHAR[INET6_ADDRSTRLEN];
 
@@ -931,9 +934,6 @@ namespace network
     {
         WI_ASSERT(family() == AF_INET || family() == AF_INET6);
 
-        // the port value is at the exact same offset with both the IPv4 and IPv6 unions
-        static_assert(FIELD_OFFSET(SOCKADDR_INET, Ipv4.sin_port) == FIELD_OFFSET(SOCKADDR_INET, Ipv6.sin6_port));
-
         // port values in a sockaddr are always in network-byte order
         m_sockaddr.Ipv4.sin_port = ::htons(port);
     }
@@ -967,9 +967,6 @@ namespace network
     {
         WI_ASSERT(family == AF_INET || family == AF_INET6);
 
-        // the port value is at the exact same offset with both the IPv4 and IPv6 unions
-        static_assert(FIELD_OFFSET(SOCKADDR_INET, Ipv4.sin_port) == FIELD_OFFSET(SOCKADDR_INET, Ipv6.sin6_port));
-
         const auto original_port{m_sockaddr.Ipv4.sin_port};
         reset(family);
         m_sockaddr.Ipv4.sin_port = original_port;
@@ -982,9 +979,6 @@ namespace network
 
     inline void socket_address::set_address_loopback(ADDRESS_FAMILY family) WI_NOEXCEPT
     {
-        // the port value is at the exact same offset with both the IPv4 and IPv6 unions
-        static_assert(FIELD_OFFSET(SOCKADDR_INET, Ipv4.sin_port) == FIELD_OFFSET(SOCKADDR_INET, Ipv6.sin6_port));
-
         const auto original_port{m_sockaddr.Ipv4.sin_port};
         reset(family);
         switch (family)

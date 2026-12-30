@@ -670,15 +670,19 @@ WI_ODR_PRAGMA("RESULT_LAZY_MESSAGE_ARGUMENTS", "0")
 #define __RFF_IF_TRAIL_COMMA
 #endif
 // Assemble the varying amounts of data into a single macro
+// Fail-fast may request more detail than regular reporting. Select source locations
+// using this family's settings even when __R_LINE_VALUE or __R_FILE_VALUE is empty.
+#define __RFF_LINE_VALUE static_cast<unsigned short>(__LINE__)
+#define __RFF_FILE_VALUE __FILE__
 #define __RFF_INFO_ONLY(CODE) \
     __RFF_IF_CALLERADDRESS(_ReturnAddress() __RFF_IF_COMMA) \
-    __RFF_IF_LINE(__R_LINE_VALUE) \
-    __RFF_IF_FILE(__RFF_COMMA __R_FILE_VALUE) \
+    __RFF_IF_LINE(__RFF_LINE_VALUE) \
+    __RFF_IF_FILE(__RFF_COMMA __RFF_FILE_VALUE) \
     __RFF_IF_FUNCTION(__RFF_COMMA __FUNCTION__) __RFF_IF_CODE(__RFF_COMMA CODE) // NOLINT(bugprone-lambda-function-name)
 #define __RFF_INFO(CODE) __RFF_INFO_ONLY(CODE) __RFF_IF_TRAIL_COMMA
 #define __RFF_INFO_NOFILE_ONLY(CODE) \
     __RFF_IF_CALLERADDRESS(_ReturnAddress() __RFF_IF_COMMA) \
-    __RFF_IF_LINE(__R_LINE_VALUE) \
+    __RFF_IF_LINE(__RFF_LINE_VALUE) \
     __RFF_IF_FILE(__RFF_COMMA "wil") \
     __RFF_IF_FUNCTION(__RFF_COMMA __FUNCTION__) __RFF_IF_CODE(__RFF_COMMA CODE) // NOLINT(bugprone-lambda-function-name)
 #define __RFF_INFO_NOFILE(CODE) __RFF_INFO_NOFILE_ONLY(CODE) __RFF_IF_TRAIL_COMMA
@@ -913,6 +917,10 @@ namespace wil
 {
 namespace details
 {
+    // Bind SDK constants here. Their definitions can name HRESULT, which the caller may hide.
+    constexpr HRESULT lazy_out_of_memory = E_OUTOFMEMORY;
+    constexpr HRESULT lazy_unexpected = E_UNEXPECTED;
+
     // Match the two pointer overloads. Snapshot a raw pointer before evaluating the message,
     // even when the expression passed to the macro is modified by a message argument.
     // A smart pointer stays borrowed for this full expression and the check returns void.
@@ -926,6 +934,14 @@ namespace details
     __forceinline const T& lazy_pointer_arg(const T& ptr) WI_NOEXCEPT
     {
         return ptr;
+    }
+
+    // Resolve operator== in WIL and the pointer's associated namespaces, as in the
+    // out-of-line checks. An unrelated overload in the caller must not change the test.
+    template <typename T>
+    __forceinline bool lazy_pointer_is_null(const T& ptr)
+    {
+        return (ptr == nullptr) ? true : false;
     }
 
     template <typename T, __R_ENABLE_IF_IS_NOT_CLASS(T)>
@@ -947,14 +963,14 @@ namespace details
 // Use reserved names so that message arguments still refer to the caller's variables.
 #define __WI_LAZY_PARAMS(family) \
     family##_IF_CALLERADDRESS(void* __wilCaller family##_COMMA) \
-    family##_IF_FUNCTION(PCSTR __wilFunction family##_COMMA)
+    family##_IF_FUNCTION(::PCSTR __wilFunction family##_COMMA)
 #define __WI_LAZY_ARGS(family) \
     family##_IF_CALLERADDRESS(_ReturnAddress() family##_COMMA) \
     family##_IF_FUNCTION(__FUNCTION__ family##_COMMA)
 #define __WI_LAZY_FIELDS(family, expression) \
     family##_IF_CALLERADDRESS(__wilCaller family##_COMMA) \
-    family##_IF_LINE(__R_LINE_VALUE family##_COMMA) \
-    family##_IF_FILE(__R_FILE_VALUE family##_COMMA) \
+    family##_IF_LINE(family##_LINE_VALUE family##_COMMA) \
+    family##_IF_FILE(family##_FILE_VALUE family##_COMMA) \
     family##_IF_FUNCTION(__wilFunction family##_COMMA) \
     family##_IF_CODE(expression family##_COMMA)
 #if __WI_LIBCPP_STD_VER >= 20
@@ -982,45 +998,51 @@ namespace details
         return result; \
     }(__WI_LAZY_ARGS(family) __WI_LAZY_UNPACK args) __WI_MSG_ARGS_WARNINGS_E
 
+// Compare the typed values directly. SDK macros like FAILED cast to unqualified
+// types and would pick up a caller's local alias when expanded inside the lambda.
 #define __WI_LAZY_IF_FAILED(family, reporter, code, hr, fmt, ...) \
-    __WI_LAZY_CHECK(family, reporter, code, (HRESULT __wilValue), \
-        (hr), FAILED(__wilValue), __wilValue, __wilValue, fmt, ##__VA_ARGS__)
+    __WI_LAZY_CHECK(family, reporter, code, (::HRESULT __wilValue), \
+        (hr), __wilValue < 0, __wilValue, __wilValue, fmt, ##__VA_ARGS__)
 #define __WI_LAZY_IF_WIN32_BOOL_FALSE(family, reporter, code, win32BOOL, fmt, ...) \
-    __WI_LAZY_CHECK(family, reporter, code, (BOOL __wilValue), \
+    __WI_LAZY_CHECK(family, reporter, code, (::BOOL __wilValue), \
         (win32BOOL), !__wilValue, ::GetLastError(), __wilValue, fmt, ##__VA_ARGS__)
 #define __WI_LAZY_IF_WIN32_ERROR(family, reporter, code, args, fmt, ...) \
-    __WI_LAZY_CHECK(family, reporter, code, (DWORD __wilValue), \
-        args, FAILED_WIN32(__wilValue), __wilValue, __wilValue, fmt, ##__VA_ARGS__)
+    __WI_LAZY_CHECK(family, reporter, code, (::DWORD __wilValue), \
+        args, __wilValue != 0, __wilValue, __wilValue, fmt, ##__VA_ARGS__)
 #define __WI_LAZY_IF_NULL_ALLOC(family, reporter, code, ptr, fmt, ...) \
     __WI_LAZY_CHECK(family, reporter, code, (const auto& __wilValue), \
-        (wil::details::lazy_pointer_arg(ptr)), __wilValue == nullptr, E_OUTOFMEMORY, \
-        wil::details::lazy_pointer_result(__wilValue), fmt, ##__VA_ARGS__)
+        (::wil::details::lazy_pointer_arg(ptr)), \
+        ::wil::details::lazy_pointer_is_null(__wilValue), ::wil::details::lazy_out_of_memory, \
+        ::wil::details::lazy_pointer_result(__wilValue), fmt, ##__VA_ARGS__)
 #define __WI_LAZY_HR_IF(family, reporter, code, hr, condition, fmt, ...) \
-    __WI_LAZY_CHECK(family, reporter, code, (HRESULT __wilHr, bool __wilValue), \
+    __WI_LAZY_CHECK(family, reporter, code, (::HRESULT __wilHr, bool __wilValue), \
         (hr, condition), __wilValue, __wilHr, __wilValue, fmt, ##__VA_ARGS__)
 #define __WI_LAZY_HR_IF_NULL(family, reporter, code, hr, ptr, fmt, ...) \
-    __WI_LAZY_CHECK(family, reporter, code, (HRESULT __wilHr, const auto& __wilValue), \
-        (hr, wil::details::lazy_pointer_arg(ptr)), __wilValue == nullptr, __wilHr, \
-        wil::details::lazy_pointer_result(__wilValue), fmt, ##__VA_ARGS__)
+    __WI_LAZY_CHECK(family, reporter, code, (::HRESULT __wilHr, const auto& __wilValue), \
+        (hr, ::wil::details::lazy_pointer_arg(ptr)), \
+        ::wil::details::lazy_pointer_is_null(__wilValue), __wilHr, \
+        ::wil::details::lazy_pointer_result(__wilValue), fmt, ##__VA_ARGS__)
 #define __WI_LAZY_LAST_ERROR_IF(family, reporter, code, condition, fmt, ...) \
     __WI_LAZY_CHECK(family, reporter, code, (bool __wilValue), \
         (condition), __wilValue, ::GetLastError(), __wilValue, fmt, ##__VA_ARGS__)
 #define __WI_LAZY_LAST_ERROR_IF_NULL(family, reporter, code, ptr, fmt, ...) \
     __WI_LAZY_CHECK(family, reporter, code, (const auto& __wilValue), \
-        (wil::details::lazy_pointer_arg(ptr)), __wilValue == nullptr, ::GetLastError(), \
-        wil::details::lazy_pointer_result(__wilValue), fmt, ##__VA_ARGS__)
+        (::wil::details::lazy_pointer_arg(ptr)), \
+        ::wil::details::lazy_pointer_is_null(__wilValue), ::GetLastError(), \
+        ::wil::details::lazy_pointer_result(__wilValue), fmt, ##__VA_ARGS__)
 #define __WI_LAZY_IF_NTSTATUS_FAILED(family, reporter, code, args, fmt, ...) \
-    __WI_LAZY_CHECK(family, reporter, code, (NTSTATUS __wilValue), \
-        args, FAILED_NTSTATUS(__wilValue), __wilValue, __wilValue, fmt, ##__VA_ARGS__)
+    __WI_LAZY_CHECK(family, reporter, code, (::NTSTATUS __wilValue), \
+        args, __wilValue < 0, __wilValue, __wilValue, fmt, ##__VA_ARGS__)
 #define __WI_LAZY_IF(family, reporter, code, condition, fmt, ...) \
     __WI_LAZY_CHECK(family, reporter, code, (bool __wilValue), \
-        (condition), __wilValue, E_UNEXPECTED, __wilValue, fmt, ##__VA_ARGS__)
+        (condition), __wilValue, ::wil::details::lazy_unexpected, __wilValue, fmt, ##__VA_ARGS__)
 #define __WI_LAZY_IF_NULL(family, reporter, code, ptr, fmt, ...) \
     __WI_LAZY_CHECK(family, reporter, code, (const auto& __wilValue), \
-        (wil::details::lazy_pointer_arg(ptr)), __wilValue == nullptr, E_UNEXPECTED, \
-        wil::details::lazy_pointer_result(__wilValue), fmt, ##__VA_ARGS__)
+        (::wil::details::lazy_pointer_arg(ptr)), \
+        ::wil::details::lazy_pointer_is_null(__wilValue), ::wil::details::lazy_unexpected, \
+        ::wil::details::lazy_pointer_result(__wilValue), fmt, ##__VA_ARGS__)
 #define __WI_LAZY_WIN32_IF(family, reporter, code, win32err, condition, fmt, ...) \
-    __WI_LAZY_CHECK(family, reporter, code, (DWORD __wilWin32, bool __wilValue), \
+    __WI_LAZY_CHECK(family, reporter, code, (::DWORD __wilWin32, bool __wilValue), \
         (win32err, condition), __wilValue, __wilWin32, __wilValue, fmt, ##__VA_ARGS__)
 #endif // C++14
 

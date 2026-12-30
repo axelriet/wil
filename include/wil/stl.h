@@ -286,8 +286,9 @@ public:
     {
     }
 
-    template <typename Traits, typename Allocator>
-    constexpr basic_zstring_view(const std::basic_string<TChar, Traits, Allocator>& str) noexcept : BaseType(str.c_str(), str.size())
+    template <typename StringTraits, typename Allocator>
+    constexpr basic_zstring_view(const std::basic_string<TChar, StringTraits, Allocator>& str) noexcept :
+        BaseType(str.c_str(), str.size())
     {
     }
 
@@ -495,16 +496,29 @@ namespace details
     wchar_literal_storage(const wchar_t (&)[N]) -> wchar_literal_storage<N>;
 } // namespace details
 
+#if __WI_LIBCPP_STD_VER >= 20
 inline namespace literals
 {
-#if __WI_LIBCPP_STD_VER >= 20
     template <wil::details::wchar_literal_storage Str>
     struct bstr_storage_t
     {
         uint32_t sizeBytes = static_cast<uint32_t>((Str.size - 1) * sizeof(wchar_t));
         decltype(Str) string{Str};
     };
+} // namespace literals
 
+namespace details
+{
+    // C++20 does not allow a static local in a constexpr function. Share one
+    // constant-initialized backing object per literal across translation units.
+    template <wchar_literal_storage Lit>
+    inline constexpr bstr_storage_t<Lit> bstr_literal_storage{};
+} // namespace details
+#endif
+
+inline namespace literals
+{
+#if __WI_LIBCPP_STD_VER >= 20
     /**
         A statically-allocated, BSTR-shaped literal: a length-prefixed wide string whose data pointer is a valid
         BSTR (usable with SysStringLen, SysStringByteLen, wcslen). No heap allocation; size is the literal's exact
@@ -518,13 +532,13 @@ inline namespace literals
     template <wil::details::wchar_literal_storage Lit>
     WI_NODISCARD constexpr auto operator""_bstr() WI_NOEXCEPT
     {
-        constexpr static const bstr_storage_t<Lit> storage{};
-        static_assert(sizeof(storage.sizeBytes) == 4);
-        static_assert(offsetof(decltype(storage), sizeBytes) == 0);
-        static_assert(offsetof(decltype(storage), string) == sizeof(uint32_t));
-        static_assert(offsetof(decltype(storage), string.value) == sizeof(uint32_t));
+        using storage_type = bstr_storage_t<Lit>;
+        static_assert(sizeof(storage_type::sizeBytes) == 4);
+        static_assert(offsetof(storage_type, sizeBytes) == 0);
+        static_assert(offsetof(storage_type, string) == sizeof(uint32_t));
+        static_assert(offsetof(storage_type, string.value) == sizeof(uint32_t));
         static_assert(Lit.size - 1 <= 0xffffffffUL / sizeof(wchar_t));
-        return const_cast<wchar_t*>(storage.string.value);
+        return const_cast<wchar_t*>(wil::details::bstr_literal_storage<Lit>.string.value);
     }
 
 #endif // __WI_LIBCPP_STD_VER >= 20

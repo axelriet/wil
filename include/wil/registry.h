@@ -17,6 +17,10 @@
 #error This header is not supported in kernel-mode.
 #endif
 
+// The SDK leaf headers need the target architecture and Windows types set up first.
+#ifndef _WINDEF_
+#include <windows.h>
+#endif
 #include <winreg.h>
 #include <new.h> // new(std::nothrow)
 #include "registry_helpers.h"

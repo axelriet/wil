@@ -11,6 +11,9 @@
 //! @file
 //! Helpers that make authoring C++/WinRT components easier.
 
+#include <type_traits>
+#include <utility>
+
 namespace wil
 {
 #ifndef __WIL_CPPWINRT_AUTHORING_PROPERTIES_INCLUDED
@@ -37,7 +40,7 @@ namespace details
         template <typename Q>
         auto operator=(Q&& q)
         {
-            m_value = wistd::forward<Q>(q);
+            m_value = std::forward<Q>(q);
             return *this;
         }
     };
@@ -46,7 +49,7 @@ namespace details
 
 template <typename T>
 struct single_threaded_property
-    : std::conditional_t<std::is_scalar_v<T> || std::is_final_v<T>, wil::details::single_threaded_property_storage<T>, T>
+    : std::conditional_t<std::is_scalar<T>::value || std::is_final<T>::value, wil::details::single_threaded_property_storage<T>, T>
 {
     single_threaded_property() = default;
     template <typename... TArgs>
@@ -55,7 +58,7 @@ struct single_threaded_property
     }
 
     using base_type =
-        std::conditional_t<std::is_scalar_v<T> || std::is_final_v<T>, wil::details::single_threaded_property_storage<T>, T>;
+        std::conditional_t<std::is_scalar<T>::value || std::is_final<T>::value, wil::details::single_threaded_property_storage<T>, T>;
 
     T operator()() const
     {
@@ -111,7 +114,10 @@ struct single_threaded_rw_property : single_threaded_property<T>
 
 #endif // __WIL_CPPWINRT_AUTHORING_PROPERTIES_INCLUDED
 
-#if (!defined(__WIL_CPPWINRT_AUTHORING_INCLUDED_ICLASSFACTORY) && defined(__IClassFactory_INTERFACE_DEFINED__)) || \
+// The property templates work without C++/WinRT. Including Windows headers alone can
+// declare IClassFactory before winrt::implements is available. Allow a later re-include.
+#if (!defined(__WIL_CPPWINRT_AUTHORING_INCLUDED_ICLASSFACTORY) && defined(__IClassFactory_INTERFACE_DEFINED__) && \
+     (defined(WINRT_BASE_H) || defined(CPPWINRT_VERSION))) || \
     defined(WIL_DOXYGEN) // class factory
 /// @cond
 #define __WIL_CPPWINRT_AUTHORING_INCLUDED_ICLASSFACTORY
@@ -153,7 +159,7 @@ struct class_factory : winrt::implements<class_factory<T, Rest...>, IClassFactor
     CATCH_RETURN()
 };
 
-#endif // !defined(__WIL_CPPWINRT_AUTHORING_INCLUDED_ICLASSFACTORY) && defined(__IClassFactory_INTERFACE_DEFINED__)
+#endif // IClassFactory and C++/WinRT
 
 #if (!defined(__WIL_CPPWINRT_AUTHORING_INCLUDED_COM_SERVER) && defined(__WIL_CPPWINRT_AUTHORING_INCLUDED_ICLASSFACTORY) && defined(__WIL__COMBASEAPI_H_)) || \
     defined(WIL_DOXYGEN) // COM server

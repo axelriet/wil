@@ -227,6 +227,15 @@ if (WIL_BUILD_LAZY_MESSAGE_MATRIX)
     endforeach()
 endif()
 
+# Keep C++14 consumers independent of the C++17 test runner and its precompiled headers.
+add_executable(witest.headers-cxx14 Cxx14HeaderTests.cpp)
+set_target_properties(witest.headers-cxx14 PROPERTIES CXX_STANDARD 14 LINK_LIBRARIES "ws2_32.lib")
+add_test(NAME witest.headers-cxx14 COMMAND $<TARGET_FILE:witest.headers-cxx14>)
+
+add_executable(witest.array-deleters ArrayDeleterTests.cpp)
+set_target_properties(witest.array-deleters PROPERTIES CXX_STANDARD 14 LINK_LIBRARIES "")
+add_test(NAME witest.array-deleters COMMAND $<TARGET_FILE:witest.array-deleters>)
+
 # This executable uses a private allocation-failure seam; do not combine it with other WIL translation units.
 add_executable(witest.stored-failure-info StoredFailureInfoTests.cpp)
 set_property(TARGET witest.stored-failure-info PROPERTY LINK_LIBRARIES "")

@@ -1345,8 +1345,7 @@ inline file_and_error_result try_open_file(
     DWORD dwFlagsAndAttributes = FILE_ATTRIBUTE_NORMAL,
     bool inheritHandle = false) noexcept
 {
-    SECURITY_ATTRIBUTES secAttributes{sizeof(secAttributes)};
-    secAttributes.bInheritHandle = inheritHandle;
+    SECURITY_ATTRIBUTES secAttributes{sizeof(secAttributes), nullptr, inheritHandle};
     auto handle = CreateFileW(path, dwDesiredAccess, dwShareMode, &secAttributes, OPEN_EXISTING, dwFlagsAndAttributes, nullptr);
     return {handle, ::GetLastError()};
 }

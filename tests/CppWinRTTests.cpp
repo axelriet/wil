@@ -1,5 +1,6 @@
 #include "pch.h"
 
+#include <wil/cppwinrt_helpers.h> // The projection can be loaded after the first include.
 #include <wil/cppwinrt.h>
 #include <winrt/Windows.Foundation.h>
 #if defined(_RESUMABLE_FUNCTIONS_SUPPORTED) || defined(__cpp_impl_coroutine)
