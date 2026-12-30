@@ -137,6 +137,58 @@ bool TryWaitLock(const Context& context, bool expected) noexcept
     return static_cast<bool>(guard) == expected;
 }
 
+// The lock is held where the test of the guard succeeded, and is free again after the guard
+bool TryWaitLockThenUse(const Context& context) noexcept
+{
+    bool held = false;
+    {
+        const auto guard = wil::try_acquire_wdf_wait_lock(context.waitLock);
+        if (!guard)
+        {
+            return false;
+        }
+        held = WaitLockHeld(context);
+        if (guard)
+        {
+            held = WaitLockHeld(context) && held;
+        }
+    }
+    return WaitLockFree(context) && held;
+}
+
+// The guards add nothing to unique_any but annotations: they move, assign, compare to nullptr and reset like it
+template <typename guard_t, typename lock_t>
+bool GuardOperations(lock_t lock) noexcept
+{
+    static_assert(sizeof(guard_t) == sizeof(lock_t), "the guard must hold nothing but the lock");
+    static_assert(!wistd::is_copy_constructible<guard_t>::value, "the guard must not be copyable");
+    static_assert(wistd::is_nothrow_move_constructible<guard_t>::value, "the guard must be nothrow movable");
+    static_assert(wistd::is_nothrow_move_assignable<guard_t>::value, "the guard must be nothrow movable");
+
+    lock->held = 1;
+    guard_t first{lock};
+    guard_t second{wistd::move(first)};
+    bool result = !first && second && (first == nullptr) && (second != nullptr) && (lock->held == 1);
+    first = wistd::move(second);
+    result = first && !second && (lock->held == 1) && result;
+    first.swap(second);
+    result = !first && second && (lock->held == 1) && result;
+    wil::swap(first, second);
+    result = first && !second && (lock->held == 1) && result;
+    first = nullptr;
+    result = !first && (lock->held == 0) && result;
+
+    lock->held = 1;
+    second.reset(lock);
+    result = second && (lock->held == 1) && result;
+    second.reset(nullptr);
+    result = !second && (lock->held == 0) && result;
+    second.reset();
+
+    guard_t empty{nullptr};
+    return !empty && (lock->held == 0) && result;
+}
+
 bool SpinLockScope(const Context& context) noexcept
 {
     bool held = false;
@@ -180,12 +232,12 @@ int main()
     {
         return 2;
     }
-    if (!TryWaitLock(context, true) || wait.held != 0 || wait.acquired != 6)
+    if (!TryWaitLock(context, true) || !TryWaitLockThenUse(context) || wait.held != 0 || wait.acquired != 7)
     {
         return 3;
     }
     wait.held = 1; // Owned by someone else: the attempt must fail, and must not release it
-    if (!TryWaitLock(context, false) || wait.held != 1 || wait.acquired != 6)
+    if (!TryWaitLock(context, false) || wait.held != 1 || wait.acquired != 7)
     {
         return 4;
     }
@@ -197,9 +249,14 @@ int main()
 
     wil::unique_wdf_wait_lock uniqueWait{&wait};
     wil::unique_wdf_spin_lock uniqueSpin{&spin};
-    if (!MemberFunctions(uniqueWait, uniqueSpin) || wait.acquired != 8 || spin.acquired != 2)
+    if (!MemberFunctions(uniqueWait, uniqueSpin) || wait.acquired != 9 || spin.acquired != 2)
     {
         return 6;
+    }
+
+    if (!GuardOperations<wil::wdf_wait_lock_release_scope_exit>(&wait) || !GuardOperations<wil::wdf_spin_lock_release_scope_exit>(&spin))
+    {
+        return 7;
     }
 
     std::puts("WDF lock guards acquire and release exactly once");

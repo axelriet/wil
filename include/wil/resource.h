@@ -3781,15 +3781,27 @@ typedef unique_any_t<semaphore_t<details::unique_storage<details::handle_resourc
 typedef unique_any<SRWLOCK*, decltype(&::ReleaseSRWLockExclusive), ::ReleaseSRWLockExclusive, details::pointer_access_noaddress> rwlock_release_exclusive_scope_exit;
 typedef unique_any<SRWLOCK*, decltype(&::ReleaseSRWLockShared), ::ReleaseSRWLockShared, details::pointer_access_noaddress> rwlock_release_shared_scope_exit;
 
-WI_NODISCARD inline rwlock_release_exclusive_scope_exit AcquireSRWLockExclusive(_Inout_ SRWLOCK* plock) WI_NOEXCEPT
+// The lock annotations of the functions that acquire a lock name the returned guard, and declare it to be the same lock as the
+// one that was acquired, so that code analysis sees the lock released when the guard is destroyed. The analysis does not see a
+// release by the guard's reset() or release(): end the scope of the guard to release the lock before acquiring it again. The
+// functions that try to acquire are not annotated, because the analysis does not relate the test of the guard to the lock.
+WI_NODISCARD inline _Requires_lock_not_held_(*plock)
+_Acquires_exclusive_lock_(return)
+_Post_same_lock_(*plock, return)
+rwlock_release_exclusive_scope_exit AcquireSRWLockExclusive(_Inout_ SRWLOCK* plock) WI_NOEXCEPT
 {
     ::AcquireSRWLockExclusive(plock);
+    _Analysis_assume_lock_released_(*plock); // the guard now owns the lock
     return rwlock_release_exclusive_scope_exit(plock);
 }
 
-WI_NODISCARD inline rwlock_release_shared_scope_exit AcquireSRWLockShared(_Inout_ SRWLOCK* plock) WI_NOEXCEPT
+WI_NODISCARD inline _Requires_lock_not_held_(*plock)
+_Acquires_shared_lock_(return)
+_Post_same_lock_(*plock, return)
+rwlock_release_shared_scope_exit AcquireSRWLockShared(_Inout_ SRWLOCK* plock) WI_NOEXCEPT
 {
     ::AcquireSRWLockShared(plock);
+    _Analysis_assume_lock_released_(*plock); // the guard now owns the lock
     return rwlock_release_shared_scope_exit(plock);
 }
 
@@ -3813,7 +3825,11 @@ public:
 
     srwlock() = default;
 
-    WI_NODISCARD rwlock_release_exclusive_scope_exit lock_exclusive() WI_NOEXCEPT
+    WI_NODISCARD
+    _Requires_lock_not_held_(*this)
+    _Acquires_exclusive_lock_(return)
+    _Post_same_lock_(*this, return)
+    rwlock_release_exclusive_scope_exit lock_exclusive() WI_NOEXCEPT
     {
         return wil::AcquireSRWLockExclusive(&m_lock);
     }
@@ -3823,7 +3839,11 @@ public:
         return wil::TryAcquireSRWLockExclusive(&m_lock);
     }
 
-    WI_NODISCARD rwlock_release_shared_scope_exit lock_shared() WI_NOEXCEPT
+    WI_NODISCARD
+    _Requires_lock_not_held_(*this)
+    _Acquires_shared_lock_(return)
+    _Post_same_lock_(*this, return)
+    rwlock_release_shared_scope_exit lock_shared() WI_NOEXCEPT
     {
         return wil::AcquireSRWLockShared(&m_lock);
     }
@@ -3839,7 +3859,11 @@ private:
 
 typedef unique_any<CRITICAL_SECTION*, decltype(&::LeaveCriticalSection), ::LeaveCriticalSection, details::pointer_access_noaddress> cs_leave_scope_exit;
 
-WI_NODISCARD inline cs_leave_scope_exit EnterCriticalSection(_Inout_ CRITICAL_SECTION* pcs) WI_NOEXCEPT
+// See the lock annotations of AcquireSRWLockExclusive. A thread can acquire a critical section again while it holds it, but the
+// analysis sees the lock released when the first of the nested guards is destroyed.
+WI_NODISCARD inline _Acquires_lock_(return)
+_Post_same_lock_(*pcs, return)
+cs_leave_scope_exit EnterCriticalSection(_Inout_ CRITICAL_SECTION* pcs) WI_NOEXCEPT
 {
     ::EnterCriticalSection(pcs);
     return cs_leave_scope_exit(pcs);
@@ -3871,7 +3895,10 @@ public:
         ::DeleteCriticalSection(&m_cs);
     }
 
-    WI_NODISCARD cs_leave_scope_exit lock() WI_NOEXCEPT
+    WI_NODISCARD
+    _Acquires_lock_(return)
+    _Post_same_lock_(*this, return)
+    cs_leave_scope_exit lock() WI_NOEXCEPT
     {
         return wil::EnterCriticalSection(&m_cs);
     }
@@ -7062,17 +7089,46 @@ using unique_wdf_key = unique_wdf_any<WDFKEY>;
 using unique_wdf_string = unique_wdf_any<WDFSTRING>;
 using unique_wdf_collection = unique_wdf_any<WDFCOLLECTION>;
 
-using wdf_wait_lock_release_scope_exit =
-    unique_any<WDFWAITLOCK, decltype(&::WdfWaitLockRelease), ::WdfWaitLockRelease, details::pointer_access_none>;
+/// @cond
+namespace details
+{
+    using unique_wdf_wait_lock_release =
+        unique_any<WDFWAITLOCK, decltype(&::WdfWaitLockRelease), ::WdfWaitLockRelease, details::pointer_access_none>;
+} // namespace details
+/// @endcond
+
+//! Calls WdfWaitLockRelease on destruction (or reset()). This is a class, and not an alias of unique_any, to annotate its
+//! operator bool: code analysis only takes the annotation into account on the guard's own type. It adds no state and no behavior.
+class wdf_wait_lock_release_scope_exit : public details::unique_wdf_wait_lock_release
+{
+    using base_t = details::unique_wdf_wait_lock_release;
+
+public:
+    using base_t::base_t;
+    using base_t::operator=;
+
+    wdf_wait_lock_release_scope_exit() = default;
+    wdf_wait_lock_release_scope_exit(wdf_wait_lock_release_scope_exit&&) = default;
+    wdf_wait_lock_release_scope_exit& operator=(wdf_wait_lock_release_scope_exit&&) = default;
+
+    // Relates the test of the guard returned by try_acquire_wdf_wait_lock to the lock: it is held where the test succeeded.
+    WI_NODISCARD
+    _When_(return, _Acquires_lock_(*this))
+    explicit operator bool() const WI_NOEXCEPT
+    {
+        return base_t::is_valid();
+    }
+};
 
 #if defined(WIL_KERNEL_MODE)
 using unique_wdf_device_init = unique_any<WDFDEVICE_INIT*, decltype(&::WdfDeviceInitFree), ::WdfDeviceInitFree>;
 #endif
 
 // The lock annotations below name the returned guard, and declare it to be the same lock as the 'lock' parameter, so that code
-// analysis sees the lock released when the guard is destroyed or reset. Annotating only the parameter would leave the caller
-// holding a lock that is never seen to be released (C26165).
+// analysis sees the lock released when the guard is destroyed. Annotating only the parameter would leave the caller holding a
+// lock that is never seen to be released (C26165). See also AcquireSRWLockExclusive.
 WI_NODISCARD inline _IRQL_requires_max_(PASSIVE_LEVEL)
+_Requires_lock_not_held_(lock)
 _Acquires_lock_(return)
 _Post_same_lock_(lock, return)
 wdf_wait_lock_release_scope_exit acquire_wdf_wait_lock(WDFWAITLOCK lock) WI_NOEXCEPT
@@ -7083,7 +7139,6 @@ wdf_wait_lock_release_scope_exit acquire_wdf_wait_lock(WDFWAITLOCK lock) WI_NOEX
 }
 
 WI_NODISCARD inline _IRQL_requires_max_(APC_LEVEL)
-_When_(return, _Acquires_lock_(return))
 _Post_same_lock_(lock, return)
 wdf_wait_lock_release_scope_exit try_acquire_wdf_wait_lock(WDFWAITLOCK lock) WI_NOEXCEPT
 {
@@ -7103,8 +7158,11 @@ wdf_wait_lock_release_scope_exit try_acquire_wdf_wait_lock(WDFWAITLOCK lock) WI_
 using wdf_spin_lock_release_scope_exit =
     unique_any<WDFSPINLOCK, decltype(&::WdfSpinLockRelease), ::WdfSpinLockRelease, details::pointer_access_none>;
 
+// This is not annotated with _IRQL_raises_, although it raises the IRQL to DISPATCH_LEVEL until the guard is destroyed: code analysis
+// does not see the guard restore the IRQL, and would report every caller (C28167). Annotating the guard's destructor instead gives
+// inconsistent results when guards overlap, because nothing relates the IRQL that is saved to the guard that restores it.
 WI_NODISCARD inline _IRQL_requires_max_(DISPATCH_LEVEL)
-_IRQL_raises_(DISPATCH_LEVEL)
+_Requires_lock_not_held_(lock)
 _Acquires_lock_(return)
 _Post_same_lock_(lock, return)
 wdf_spin_lock_release_scope_exit acquire_wdf_spin_lock(WDFSPINLOCK lock) WI_NOEXCEPT
@@ -7140,8 +7198,9 @@ namespace details
 
         WI_NODISCARD
         _IRQL_requires_max_(DISPATCH_LEVEL)
-        _IRQL_raises_(DISPATCH_LEVEL)
+        _Requires_lock_not_held_(*this)
         _Acquires_lock_(return)
+        _Post_same_lock_(*this, return)
         wdf_spin_lock_release_scope_exit acquire() WI_NOEXCEPT
         {
             return wil::acquire_wdf_spin_lock(wdf_lock_storage_t::get());
@@ -7168,7 +7227,9 @@ namespace details
 
         WI_NODISCARD
         _IRQL_requires_max_(PASSIVE_LEVEL)
+        _Requires_lock_not_held_(*this)
         _Acquires_lock_(return)
+        _Post_same_lock_(*this, return)
         wdf_wait_lock_release_scope_exit acquire() WI_NOEXCEPT
         {
             return wil::acquire_wdf_wait_lock(wdf_lock_storage_t::get());
@@ -7176,7 +7237,7 @@ namespace details
 
         WI_NODISCARD
         _IRQL_requires_max_(APC_LEVEL)
-        _When_(return, _Acquires_lock_(return))
+        _Post_same_lock_(*this, return)
         wdf_wait_lock_release_scope_exit try_acquire() WI_NOEXCEPT
         {
             return wil::try_acquire_wdf_wait_lock(wdf_lock_storage_t::get());
@@ -7631,6 +7692,9 @@ WI_NODISCARD
 inline _IRQL_requires_max_(DISPATCH_LEVEL)
 _IRQL_saves_
 _IRQL_raises_(DISPATCH_LEVEL)
+_Requires_lock_not_held_(*spinLock)
+_Acquires_lock_(return)
+_Post_same_lock_(*spinLock, return)
 kspin_lock_guard acquire_kspin_lock(_In_ PKSPIN_LOCK spinLock)
 {
     details::kspin_lock_saved_irql spinLockSavedIrql;
@@ -7641,6 +7705,9 @@ kspin_lock_guard acquire_kspin_lock(_In_ PKSPIN_LOCK spinLock)
 
 WI_NODISCARD
 inline _IRQL_requires_min_(DISPATCH_LEVEL)
+_Requires_lock_not_held_(*spinLock)
+_Acquires_lock_(return)
+_Post_same_lock_(*spinLock, return)
 kspin_lock_at_dpc_guard acquire_kspin_lock_at_dpc(_In_ PKSPIN_LOCK spinLock)
 {
     KeAcquireSpinLockAtDpcLevel(spinLock);
@@ -7667,6 +7734,9 @@ public:
     _IRQL_requires_max_(DISPATCH_LEVEL)
     _IRQL_saves_
     _IRQL_raises_(DISPATCH_LEVEL)
+    _Requires_lock_not_held_(*this)
+    _Acquires_lock_(return)
+    _Post_same_lock_(*this, return)
     kspin_lock_guard acquire() WI_NOEXCEPT
     {
         return acquire_kspin_lock(&m_kSpinLock);
@@ -7674,6 +7744,9 @@ public:
 
     WI_NODISCARD
     _IRQL_requires_min_(DISPATCH_LEVEL)
+    _Requires_lock_not_held_(*this)
+    _Acquires_lock_(return)
+    _Post_same_lock_(*this, return)
     kspin_lock_at_dpc_guard acquire_at_dpc() WI_NOEXCEPT
     {
         return acquire_kspin_lock_at_dpc(&m_kSpinLock);
@@ -7934,6 +8007,9 @@ using push_lock_shared_guard =
 
 WI_NODISCARD
 inline _IRQL_requires_max_(APC_LEVEL)
+_Requires_lock_not_held_(*pushLock)
+_Acquires_lock_(return)
+_Post_same_lock_(*pushLock, return)
 push_lock_exclusive_guard acquire_push_lock_exclusive(EX_PUSH_LOCK* pushLock) WI_NOEXCEPT
 {
     ::KeEnterCriticalRegion();
@@ -7943,6 +8019,9 @@ push_lock_exclusive_guard acquire_push_lock_exclusive(EX_PUSH_LOCK* pushLock) WI
 
 WI_NODISCARD
 inline _IRQL_requires_max_(APC_LEVEL)
+_Requires_lock_not_held_(*pushLock)
+_Acquires_lock_(return)
+_Post_same_lock_(*pushLock, return)
 push_lock_shared_guard acquire_push_lock_shared(EX_PUSH_LOCK* pushLock) WI_NOEXCEPT
 {
     ::KeEnterCriticalRegion();
@@ -7968,6 +8047,9 @@ public:
 
     WI_NODISCARD
     _IRQL_requires_max_(APC_LEVEL)
+    _Requires_lock_not_held_(*this)
+    _Acquires_lock_(return)
+    _Post_same_lock_(*this, return)
     push_lock_exclusive_guard acquire_exclusive() WI_NOEXCEPT
     {
         return acquire_push_lock_exclusive(&m_pushLock);
@@ -7975,6 +8057,9 @@ public:
 
     WI_NODISCARD
     _IRQL_requires_max_(APC_LEVEL)
+    _Requires_lock_not_held_(*this)
+    _Acquires_lock_(return)
+    _Post_same_lock_(*this, return)
     push_lock_shared_guard acquire_shared() WI_NOEXCEPT
     {
         return acquire_push_lock_shared(&m_pushLock);

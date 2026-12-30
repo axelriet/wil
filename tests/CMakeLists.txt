@@ -263,19 +263,27 @@ endif()
 add_executable(witest.wdf-locks WdfLockTests.cpp)
 set_property(TARGET witest.wdf-locks PROPERTY LINK_LIBRARIES "")
 add_test(NAME witest.wdf-locks COMMAND $<TARGET_FILE:witest.wdf-locks>)
+add_executable(witest.lock-guards LockGuardTests.cpp)
+set_property(TARGET witest.lock-guards PROPERTY LINK_LIBRARIES "")
+add_test(NAME witest.lock-guards COMMAND $<TARGET_FILE:witest.lock-guards>)
 # The lock checks are in the concurrency checker, which '/analyze' alone does not run: it is an extension of a plugin that sits
 # next to the compiler, and is selected with an environment variable.
 if (MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     get_filename_component(WIL_COMPILER_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
     set(WIL_ESPX_ENGINE "${WIL_COMPILER_DIR}/EspXEngine.dll")
     if (EXISTS "${WIL_ESPX_ENGINE}")
-        add_executable(witest.wdf-locks.prefast WdfLockTests.cpp)
-        set_target_properties(witest.wdf-locks.prefast PROPERTIES
-            LINK_LIBRARIES ""
-            CXX_COMPILER_LAUNCHER "${CMAKE_COMMAND};-E;env;Esp_Extensions=ConcurrencyCheck.dll")
-        target_compile_options(witest.wdf-locks.prefast PRIVATE
-            # Only the lock checks are errors, not what else the analysis reports in the SDK and WIL headers
-            /analyze /analyze:WX- "/analyze:plugin${WIL_ESPX_ENGINE}" /we26110 /we26111 /we26117 /we26165 /we26166 /we26167)
-        add_test(NAME witest.wdf-locks.prefast COMMAND $<TARGET_FILE:witest.wdf-locks.prefast>)
+        foreach (lock_test "wdf-locks;WdfLockTests.cpp" "lock-guards;LockGuardTests.cpp")
+            list(GET lock_test 0 lock_test_name)
+            list(GET lock_test 1 lock_test_source)
+            set(target "witest.${lock_test_name}.prefast")
+            add_executable(${target} ${lock_test_source})
+            set_target_properties(${target} PROPERTIES
+                LINK_LIBRARIES ""
+                CXX_COMPILER_LAUNCHER "${CMAKE_COMMAND};-E;env;Esp_Extensions=ConcurrencyCheck.dll")
+            target_compile_options(${target} PRIVATE
+                # Only the lock checks are errors, not what else the analysis reports in the SDK and WIL headers
+                /analyze /analyze:WX- "/analyze:plugin${WIL_ESPX_ENGINE}" /we26110 /we26111 /we26117 /we26165 /we26166 /we26167)
+            add_test(NAME ${target} COMMAND $<TARGET_FILE:${target}>)
+        endforeach()
     endif()
 endif()
