@@ -259,3 +259,23 @@ if (MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     target_compile_options(witest.lazy-analysis.prefast PRIVATE /analyze)
     add_test(NAME witest.lazy-analysis.prefast COMMAND $<TARGET_FILE:witest.lazy-analysis.prefast>)
 endif()
+
+add_executable(witest.wdf-locks WdfLockTests.cpp)
+set_property(TARGET witest.wdf-locks PROPERTY LINK_LIBRARIES "")
+add_test(NAME witest.wdf-locks COMMAND $<TARGET_FILE:witest.wdf-locks>)
+# The lock checks are in the concurrency checker, which '/analyze' alone does not run: it is an extension of a plugin that sits
+# next to the compiler, and is selected with an environment variable.
+if (MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    get_filename_component(WIL_COMPILER_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    set(WIL_ESPX_ENGINE "${WIL_COMPILER_DIR}/EspXEngine.dll")
+    if (EXISTS "${WIL_ESPX_ENGINE}")
+        add_executable(witest.wdf-locks.prefast WdfLockTests.cpp)
+        set_target_properties(witest.wdf-locks.prefast PROPERTIES
+            LINK_LIBRARIES ""
+            CXX_COMPILER_LAUNCHER "${CMAKE_COMMAND};-E;env;Esp_Extensions=ConcurrencyCheck.dll")
+        target_compile_options(witest.wdf-locks.prefast PRIVATE
+            # Only the lock checks are errors, not what else the analysis reports in the SDK and WIL headers
+            /analyze /analyze:WX- "/analyze:plugin${WIL_ESPX_ENGINE}" /we26110 /we26111 /we26117 /we26165 /we26166 /we26167)
+        add_test(NAME witest.wdf-locks.prefast COMMAND $<TARGET_FILE:witest.wdf-locks.prefast>)
+    endif()
+endif()

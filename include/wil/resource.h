@@ -7069,22 +7069,29 @@ using wdf_wait_lock_release_scope_exit =
 using unique_wdf_device_init = unique_any<WDFDEVICE_INIT*, decltype(&::WdfDeviceInitFree), ::WdfDeviceInitFree>;
 #endif
 
+// The lock annotations below name the returned guard, and declare it to be the same lock as the 'lock' parameter, so that code
+// analysis sees the lock released when the guard is destroyed or reset. Annotating only the parameter would leave the caller
+// holding a lock that is never seen to be released (C26165).
 WI_NODISCARD inline _IRQL_requires_max_(PASSIVE_LEVEL)
-_Acquires_lock_(lock)
+_Acquires_lock_(return)
+_Post_same_lock_(lock, return)
 wdf_wait_lock_release_scope_exit acquire_wdf_wait_lock(WDFWAITLOCK lock) WI_NOEXCEPT
 {
     ::WdfWaitLockAcquire(lock, nullptr);
+#pragma warning(suppress : 26165 26166) // the guard now owns the lock (the analysis does not look inside its constructor)
     return wdf_wait_lock_release_scope_exit(lock);
 }
 
 WI_NODISCARD inline _IRQL_requires_max_(APC_LEVEL)
-_When_(return, _Acquires_lock_(lock))
+_When_(return, _Acquires_lock_(return))
+_Post_same_lock_(lock, return)
 wdf_wait_lock_release_scope_exit try_acquire_wdf_wait_lock(WDFWAITLOCK lock) WI_NOEXCEPT
 {
     LONGLONG timeout = 0;
     NTSTATUS status = ::WdfWaitLockAcquire(lock, &timeout);
     if (status == STATUS_SUCCESS)
     {
+#pragma warning(suppress : 26165 26166) // the guard now owns the lock (the analysis does not look inside its constructor)
         return wdf_wait_lock_release_scope_exit(lock);
     }
     else
@@ -7098,10 +7105,12 @@ using wdf_spin_lock_release_scope_exit =
 
 WI_NODISCARD inline _IRQL_requires_max_(DISPATCH_LEVEL)
 _IRQL_raises_(DISPATCH_LEVEL)
-_Acquires_lock_(lock)
+_Acquires_lock_(return)
+_Post_same_lock_(lock, return)
 wdf_spin_lock_release_scope_exit acquire_wdf_spin_lock(WDFSPINLOCK lock) WI_NOEXCEPT
 {
     ::WdfSpinLockAcquire(lock);
+#pragma warning(suppress : 26165 26166) // the guard now owns the lock (the analysis does not look inside its constructor)
     return wdf_spin_lock_release_scope_exit(lock);
 }
 
@@ -7132,6 +7141,7 @@ namespace details
         WI_NODISCARD
         _IRQL_requires_max_(DISPATCH_LEVEL)
         _IRQL_raises_(DISPATCH_LEVEL)
+        _Acquires_lock_(return)
         wdf_spin_lock_release_scope_exit acquire() WI_NOEXCEPT
         {
             return wil::acquire_wdf_spin_lock(wdf_lock_storage_t::get());
@@ -7158,6 +7168,7 @@ namespace details
 
         WI_NODISCARD
         _IRQL_requires_max_(PASSIVE_LEVEL)
+        _Acquires_lock_(return)
         wdf_wait_lock_release_scope_exit acquire() WI_NOEXCEPT
         {
             return wil::acquire_wdf_wait_lock(wdf_lock_storage_t::get());
@@ -7165,6 +7176,7 @@ namespace details
 
         WI_NODISCARD
         _IRQL_requires_max_(APC_LEVEL)
+        _When_(return, _Acquires_lock_(return))
         wdf_wait_lock_release_scope_exit try_acquire() WI_NOEXCEPT
         {
             return wil::try_acquire_wdf_wait_lock(wdf_lock_storage_t::get());
@@ -7347,8 +7359,8 @@ public:
     wdf_request_completer& operator=(const wdf_request_completer&) = delete;
 
     wdf_request_completer(wdf_request_completer&& other) WI_NOEXCEPT : m_wdfRequest(other.m_wdfRequest),
-                                                                       m_status(other.m_status),
                                                                        m_information(other.m_information),
+                                                                       m_status(other.m_status),
 #if defined(WIL_KERNEL_MODE)
                                                                        m_priorityBoost(other.m_priorityBoost),
 #endif
