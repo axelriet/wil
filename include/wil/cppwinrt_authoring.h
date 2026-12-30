@@ -368,7 +368,7 @@ struct single_threaded_notifying_property : single_threaded_rw_property<T>
         const winrt::Windows::Foundation::IInspectable& sender,
         std::wstring_view name,
         TArgs&&... args) :
-        single_threaded_rw_property<T>(std::forward<TArgs...>(args)...), m_name(name), m_npc(npc), m_sender(sender)
+        single_threaded_rw_property<T>(std::forward<TArgs>(args)...), m_name(name), m_npc(npc), m_sender(sender)
     {
     }
 
@@ -393,7 +393,7 @@ private:
  */
 #define WIL_NOTIFYING_PROPERTY(type, name, ...) \
     type m_##name{__VA_ARGS__}; \
-    auto name() const noexcept \
+    auto name() const noexcept(std::is_nothrow_copy_constructible_v<type>) \
     { \
         return m_##name; \
     } \

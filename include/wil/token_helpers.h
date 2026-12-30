@@ -451,7 +451,7 @@ inline HRESULT impersonate_token_nothrow(HANDLE token, unique_token_reverter& re
     wil::unique_handle currentToken;
 
     // Get the token for the current thread. If there wasn't one, the reset will clear it as well
-    if (!OpenThreadToken(GetCurrentThread(), TOKEN_ALL_ACCESS, TRUE, &currentToken))
+    if (!OpenThreadToken(GetCurrentThread(), TOKEN_IMPERSONATE, TRUE, &currentToken))
     {
         RETURN_LAST_ERROR_IF(::GetLastError() != ERROR_NO_TOKEN);
     }
@@ -513,7 +513,7 @@ wil::unique_hfile OpenFileAsSessionuser(_In_z_ const wchar_t* filePath, DWORD se
     auto priorToken = wil::impersonate_token(userToken.get());
 
     wil::unique_hfile userFile(::CreateFile(filePath, ...));
-    THROW_LAST_ERROR_IF(::GetLastError() != ERROR_FILE_NOT_FOUND);
+    THROW_LAST_ERROR_IF(!userFile && (::GetLastError() != ERROR_FILE_NOT_FOUND));
 
     return userFile;
 }

@@ -13,6 +13,7 @@
 
 #include <WinUser.h>
 #include <exception>
+#include <memory>
 
 #include "common.h"
 
@@ -21,44 +22,36 @@ namespace wil
 {
 namespace details
 {
-    template <typename T>
-    struct always_false : wistd::false_type
+#pragma warning(push)
+#pragma warning(disable : 4702) // The callback may unconditionally throw.
+    template <typename Callback>
+    BOOL InvokeEnumCallback(Callback& callback, HWND hwnd, wistd::true_type)
     {
-    };
+        callback(hwnd);
+        return TRUE;
+    }
+#pragma warning(pop)
+
+    template <typename Callback>
+    BOOL InvokeEnumCallback(Callback& callback, HWND hwnd, wistd::false_type)
+    {
+        using result_t = decltype(callback(hwnd));
+        static_assert(wistd::is_same<result_t, bool>::value || wistd::is_same<result_t, HRESULT>::value,
+                      "Callback must return void, bool, or HRESULT");
+        return wistd::is_same<result_t, HRESULT>::value ? callback(hwnd) == S_OK : !!callback(hwnd);
+    }
 
     template <typename TCallback>
     BOOL __stdcall EnumWindowsCallbackNoThrow(HWND hwnd, LPARAM lParam)
     {
-        auto pCallback = reinterpret_cast<TCallback*>(lParam);
-#if __cpp_if_constexpr >= 201606L
-        using result_t = decltype((*pCallback)(hwnd));
-        if constexpr (wistd::is_void_v<result_t>)
-        {
-            (*pCallback)(hwnd);
-            return TRUE;
-        }
-        else if constexpr (wistd::is_same_v<result_t, HRESULT>)
-        {
-            // NB: this works for both HRESULT and NTSTATUS as both S_OK and ERROR_SUCCESS are 0
-            return (S_OK == (*pCallback)(hwnd)) ? TRUE : FALSE;
-        }
-        else if constexpr (std::is_same_v<result_t, bool>)
-        {
-            return (*pCallback)(hwnd) ? TRUE : FALSE;
-        }
-        else
-        {
-            static_assert(details::always_false<TCallback>::value, "Callback must return void, bool, or HRESULT");
-        }
-#else
-        return (*pCallback)(hwnd);
-#endif
+        auto& callback = *reinterpret_cast<TCallback*>(lParam);
+        return InvokeEnumCallback(callback, hwnd, typename wistd::is_void<decltype(callback(hwnd))>::type{});
     }
 
     template <typename TEnumApi, typename TCallback>
     void DoEnumWindowsNoThrow(TEnumApi&& enumApi, TCallback&& callback) noexcept
     {
-        enumApi(EnumWindowsCallbackNoThrow<TCallback>, reinterpret_cast<LPARAM>(&callback));
+        enumApi(EnumWindowsCallbackNoThrow<wistd::remove_reference_t<TCallback>>, reinterpret_cast<LPARAM>(std::addressof(callback)));
     }
 
 #ifdef WIL_ENABLE_EXCEPTIONS
@@ -75,30 +68,7 @@ namespace details
         auto pCallbackData = reinterpret_cast<EnumWindowsCallbackData<TCallback>*>(lParam);
         try
         {
-            auto pCallback = pCallbackData->pCallback;
-#if __cpp_if_constexpr >= 201606L
-            using result_t = decltype((*pCallback)(hwnd));
-            if constexpr (std::is_void_v<result_t>)
-            {
-                (*pCallback)(hwnd);
-                return TRUE;
-            }
-            else if constexpr (std::is_same_v<result_t, HRESULT>)
-            {
-                // NB: this works for both HRESULT and NTSTATUS as both S_OK and ERROR_SUCCESS are 0
-                return (S_OK == (*pCallback)(hwnd)) ? TRUE : FALSE;
-            }
-            else if constexpr (std::is_same_v<result_t, bool>)
-            {
-                return (*pCallback)(hwnd) ? TRUE : FALSE;
-            }
-            else
-            {
-                static_assert(details::always_false<TCallback>::value, "Callback must return void, bool, or HRESULT");
-            }
-#else
-            return (*pCallback)(hwnd);
-#endif
+            return EnumWindowsCallbackNoThrow<TCallback>(hwnd, reinterpret_cast<LPARAM>(pCallbackData->pCallback));
         }
         catch (...)
         {
@@ -110,8 +80,9 @@ namespace details
     template <typename TEnumApi, typename TCallback>
     void DoEnumWindows(TEnumApi&& enumApi, TCallback&& callback)
     {
-        EnumWindowsCallbackData<TCallback> callbackData = {nullptr, &callback};
-        enumApi(EnumWindowsCallback<TCallback>, reinterpret_cast<LPARAM>(&callbackData));
+        using Callback = wistd::remove_reference_t<TCallback>;
+        EnumWindowsCallbackData<Callback> callbackData = {nullptr, std::addressof(callback)};
+        enumApi(EnumWindowsCallback<Callback>, reinterpret_cast<LPARAM>(&callbackData));
         if (callbackData.exception)
         {
             std::rethrow_exception(callbackData.exception);

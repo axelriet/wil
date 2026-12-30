@@ -806,6 +806,17 @@ TEST_CASE("CppWinRTTests::BatchedRangeAdapter", "[cppwinrt]")
         REQUIRE(observed == expected);
     }
 
+    {
+        auto vec = winrt::single_threaded_vector<int32_t>({1, 2});
+        auto it = wil::batched_range(vec).begin();
+        auto copy = it;
+        REQUIRE(it == copy);
+        auto previous = it++;
+        REQUIRE(*previous == 1);
+        REQUIRE(*it == 2);
+        REQUIRE(it != copy);
+    }
+
     // Exactly one element beyond a single block boundary.
     {
         auto vec = winrt::single_threaded_vector<int32_t>(std::vector<int32_t>(129, 7));
@@ -982,6 +993,7 @@ TEST_CASE("CppWinRTTests::MakeReady", "[cppwinrt]")
 
     // Failed action: Error status, GetResults/get throw the carried HRESULT.
     {
+        REQUIRE(wil::already_failed(S_FALSE).ErrorCode() == E_INVALIDARG);
         IAsyncAction action = wil::already_failed(E_ACCESSDENIED);
         REQUIRE(action.Status() == AsyncStatus::Error);
         REQUIRE(action.ErrorCode() == E_ACCESSDENIED);

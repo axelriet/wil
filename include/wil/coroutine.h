@@ -19,7 +19,7 @@
  * - T must be a copyable object, movable object, reference, or void.
  * - The coroutine may be awaited at most once. The second await will crash.
  * - The coroutine may be abandoned (allowed to destruct without co_await),
- *   in which case unobserved exceptions are fatal.
+ *   in which case unobserved exceptions are discarded.
  * - By default, wil::task resumes on an arbitrary thread.
  * - By default, wil::com_task resumes in the same COM apartment.
  * - task.resume_any_thread() allows resumption on any thread.
@@ -57,7 +57,7 @@
  * | Can be consumed by non-C++ languages                | No        | Yes       | No            |
  * | Implementation is small and efficient               | No        | Yes       | Yes           |
  * | Can abandon coroutine (fail to co_await)            | Yes       | Yes       | Yes           |
- * | Exception in abandoned coroutine                    | Crash     | Ignored   | Crash         |
+ * | Exception in abandoned coroutine                    | Crash     | Ignored   | Ignored       |
  * | Coroutine starts automatically                      | Yes       | Yes       | Yes           |
  * | Coroutine starts synchronously                      | No        | Yes       | Yes           |
  * | Integrates with C++/WinRT coroutine callouts        | No        | Yes       | No            |
@@ -424,8 +424,7 @@ struct promise_base
     // The client lost interest in the coroutine, either because they are discarding
     // the result without awaiting (risky!), or because they have finished awaiting.
     // Discarding the result without awaiting is risky because any exception in the coroutine
-    // will be unobserved and result in a crash. If you want to disallow it, then
-    // raise an exception if waiting == running_ptr.
+    // will be unobserved and discarded.
     void abandon()
     {
         auto waiting = m_waiting.exchange(abandoned_ptr(), std::memory_order_acq_rel);
@@ -727,11 +726,11 @@ decltype(auto) task_base<T>::get() &&
 {
     if (!promise->client_await_ready())
     {
-        bool completed = false;
+        long completed = 0;
         if (promise->client_await_suspend(&completed, wake_by_address))
         {
-            bool pending = false;
-            while (!completed)
+            long pending = 0;
+            while (InterlockedCompareExchange(&completed, 0, 0) == 0)
             {
                 WaitOnAddress(&completed, &pending, sizeof(pending), INFINITE);
             }
@@ -743,7 +742,7 @@ decltype(auto) task_base<T>::get() &&
 template <typename T>
 void __stdcall task_base<T>::wake_by_address(void* completed)
 {
-    *reinterpret_cast<bool*>(completed) = true;
+    InterlockedExchange(static_cast<long*>(completed), 1);
     WakeByAddressSingle(completed);
 }
 } // namespace wil::details::coro
@@ -816,9 +815,9 @@ struct apartment_resumer
         }
     }
 
-    static wil::com_ptr<IContextCallback> current_context()
+    static wil::com_ptr_nothrow<IContextCallback> current_context()
     {
-        wil::com_ptr<IContextCallback> context;
+        wil::com_ptr_nothrow<IContextCallback> context;
         // This will fail if COM is not initialized. Treat as implicit MTA.
         // Do not use IID_PPV_ARGS to avoid ambiguity between ::IUnknown and winrt::IUnknown.
         CoGetObjectContext(__uuidof(IContextCallback), reinterpret_cast<void**>(&context));
@@ -826,7 +825,7 @@ struct apartment_resumer
     }
 
     __WI_COROUTINE_NAMESPACE::coroutine_handle<> waiter;
-    wil::com_ptr<IContextCallback> context{nullptr};
+    wil::com_ptr_nothrow<IContextCallback> context{nullptr};
     apartment_info info{};
     HRESULT resume_result = S_OK;
 
@@ -835,10 +834,6 @@ struct apartment_resumer
         waiter = handle;
         info.load();
         context = current_context();
-        if (context == nullptr)
-        {
-            __debugbreak();
-        }
     }
 
     static void __stdcall resume_in_context(void* parameter)
@@ -851,17 +846,17 @@ struct apartment_resumer
         }
         else if (is_sta())
         {
-            submit_threadpool_callback(resume_context, self);
+            if (!TrySubmitThreadpoolCallback(resume_context, self, nullptr))
+            {
+                // final_suspend cannot throw. Surface the failure at await_resume.
+                self->resume_result = HRESULT_FROM_WIN32(::GetLastError());
+                self->waiter();
+            }
         }
         else
         {
             self->resume_context_sync();
         }
-    }
-
-    static void submit_threadpool_callback(PTP_SIMPLE_CALLBACK callback, void* context)
-    {
-        THROW_IF_WIN32_BOOL_FALSE(TrySubmitThreadpoolCallback(callback, context, nullptr));
     }
 
     static void CALLBACK resume_context(PTP_CALLBACK_INSTANCE /*instance*/, void* parameter)
@@ -896,7 +891,11 @@ struct apartment_resumer
 
     void check()
     {
+#ifdef WIL_ENABLE_EXCEPTIONS
         THROW_IF_FAILED(resume_result);
+#else
+        FAIL_FAST_IF_FAILED(resume_result);
+#endif
     }
 };
 

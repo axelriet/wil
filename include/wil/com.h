@@ -20,6 +20,7 @@
 #include "resource.h" // last to ensure _COMBASEAPI_H_ protected definitions are available
 
 #if WIL_USE_STL && WI_HAS_INCLUDE(<tuple>, 1) // Tuple is C++11... assume available
+#include <iterator>
 #include <tuple>
 #endif
 #if WIL_USE_STL && WI_HAS_INCLUDE(<type_traits>, 1) // Type traits is old... assume available
@@ -2521,7 +2522,7 @@ inline HRESULT stream_copy_all_nothrow(_In_ IStream* source, _In_ IStream* targe
 ~~~~
 IStream* source = // ...
 IStream* target = // ...
-RETURN_IF_FAILED(wil::stream_copy_all_nothrow(source, target, 16));
+RETURN_IF_FAILED(wil::stream_copy_exact_nothrow(source, target, 16));
 ~~~~
 @param source The stream from which to copy at most `amount` bytes
 @param target The steam to which to copy at most `amount` bytes
@@ -2530,7 +2531,7 @@ RETURN_IF_FAILED(wil::stream_copy_all_nothrow(source, target, 16));
 inline HRESULT stream_copy_exact_nothrow(_In_ IStream* source, _In_ IStream* target, unsigned long long amount)
 {
     unsigned long long copied;
-    RETURN_IF_FAILED(stream_copy_bytes_nothrow(source, target, ULLONG_MAX, &copied));
+    RETURN_IF_FAILED(stream_copy_bytes_nothrow(source, target, amount, &copied));
     RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_INVALID_DATA), copied != amount);
 
     return S_OK;
@@ -2627,7 +2628,7 @@ form expected by IStream_ReadStr and wil::string_read_stream.
 @code
 IStream* target = // ...
 RETURN_IF_FAILED(wil::stream_write_string_nothrow(target, L"Waffles"));
-// Produces wchar_t[] { 0x3, L'W', L'a', L'f', L'f', L'l', L'e', L's' };
+// Produces wchar_t[] { 0x7, L'W', L'a', L'f', L'f', L'l', L'e', L's' };
 @endcode
 @param target The stream to which to write a string
 @param source The string to write. When nullptr, a zero-length string is written.
@@ -2861,7 +2862,7 @@ inline unsigned long long stream_copy_all(_In_ IStream* source, _In_ IStream* ta
 ~~~~
 IStream* source = // ...
 IStream* target = // ...
-wil::stream_copy_all_nothrow(source, target, sizeof(SOMETHING));
+wil::stream_copy_exact(source, target, sizeof(SOMETHING));
 ~~~~
 @param source The stream from which to copy at most `amount` bytes
 @param target The steam to which to copy at most `amount` bytes
@@ -3182,7 +3183,7 @@ namespace details
         // of an enumerated object.
         // For example, if you have an enumerator that enumerates BSTRs, you must specify wil::unique_bstr as the
         // smart pointer type to receive the enumerated BSTRs.
-        // auto it = wil::com_iterator<wil::unique_bstr>(pEnumBStr);
+        // auto range = wil::make_range<wil::unique_bstr>(pEnumBStr);
         static_assert(
             wistd::is_same_v<T, void>,
             "Couldn't deduce a smart pointer type for the enumerator's output. You must explicitly specify a smart-object type to receive the enumerated objects.");
@@ -3215,6 +3216,13 @@ private:
 
 public:
     using smart_result = TActualStoredType;
+    using value_type = TActualStoredType;
+    using difference_type = ptrdiff_t;
+    using pointer = value_type*;
+    using reference = value_type&;
+#if WIL_USE_STL
+    using iterator_category = std::input_iterator_tag;
+#endif
     com_iterator(com_iterator&&) = default;
     com_iterator(com_iterator const&) = default;
     com_iterator& operator=(com_iterator&&) = default;
@@ -3238,6 +3246,20 @@ public:
     const auto& operator*() const
     {
         return m_currentValue;
+    }
+
+    const value_type* operator->() const
+    {
+        return wistd::addressof(m_currentValue);
+    }
+
+    com_iterator operator++(int)
+    {
+        com_iterator previous(nullptr);
+        previous.m_enum = m_enum;
+        previous.m_currentValue = wistd::move(m_currentValue);
+        ++*this;
+        return previous;
     }
 
     com_iterator& operator++()
@@ -3325,11 +3347,10 @@ WI_NODISCARD auto make_range(IEnumXxx* enumPtr)
     return iterator_range(enumPtr);
 }
 
-template <typename TEnum, typename = wistd::enable_if_t<wil::details::has_next_v<TEnum*>>>
-auto make_range(const wil::com_ptr<TEnum>& enumerable)
+template <typename TStoredType = void, typename TEnum, typename Policy, typename = wistd::enable_if_t<wil::details::has_next_v<TEnum*>>>
+auto make_range(const wil::com_ptr_t<TEnum, Policy>& enumerable)
 {
-    using Enumerated = typename wil::details::com_enumerator_traits<TEnum>::smart_result;
-    return wil::make_range<Enumerated>(enumerable.get());
+    return wil::make_range<TStoredType>(enumerable.get());
 }
 
 #ifdef __IShellItemArray_INTERFACE_DEFINED__

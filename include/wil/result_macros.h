@@ -825,6 +825,8 @@ WI_ODR_PRAGMA("WIL_FreeMemory", "0")
 #endif
 // end-of-repeated fail-fast handling macros
 
+// _MSG literals are stored as narrow strings but use wide printf semantics at runtime.
+// Prefer %hs for narrow arguments and %ls for wide ones to make the width explicit.
 // Force the compiler to evaluate a call to 'wprintf' to verify the format string & args and produce warnings if there
 // are any issues. The short-circuit 'and' will prevent the call and strings used from making it into the binary.
 // Note that this requires using a string literal for the format string. If you don't, you'll get the following compiler
@@ -1973,6 +1975,7 @@ namespace details
         va_list argList;
         va_start(argList, format);
         StringCchVPrintfW(dest, (destEnd - dest), format, argList);
+        va_end(argList);
         return (destEnd == dest) ? dest : (dest + wcslen(dest));
     }
 } // namespace details
@@ -2084,7 +2087,7 @@ inline HRESULT GetFailureLogString(
         }
 
         dest = details::LogStringPrintf(
-            dest, destEnd, L"%hs(%d) tid(%x) 0x%08X %ws", pszType, failure.cFailureCount, ::GetCurrentThreadId(), errorCode, szErrorText);
+            dest, destEnd, L"%hs(%d) tid(%x) 0x%08X %ws", pszType, failure.cFailureCount, failure.threadId, errorCode, szErrorText);
 
         if ((failure.pszMessage != nullptr) || (failure.pszCallContext != nullptr) || (failure.pszFunction != nullptr))
         {
@@ -2216,6 +2219,8 @@ namespace details
         _When_(debugString != nullptr, _Pre_satisfies_(debugStringChars > 0)) size_t debugStringChars,
         _Out_ bool* isNormalized) WI_PFN_NOEXCEPT = nullptr;
 
+    __declspec(selectany) bool(__stdcall* g_pfnIsCaughtBadAlloc)() WI_PFN_NOEXCEPT = nullptr;
+
     // C++/WinRT additions
     extern "C" __declspec(selectany) HRESULT(__stdcall* g_pfnResultFromCaughtException_CppWinRt)(
         _Out_writes_opt_(debugStringChars) PWSTR debugString,
@@ -2306,7 +2311,7 @@ namespace details
         TFunctor&& functor;
 
     public:
-        functor_wrapper_HRESULT(TFunctor& functor_) : functor(wistd::forward<TFunctor>(functor_))
+        functor_wrapper_HRESULT(TFunctor&& functor_) : functor(wistd::forward<TFunctor>(functor_))
         {
         }
         HRESULT Run() override
@@ -2535,7 +2540,11 @@ namespace details
                 return true;
             }
 
-            long* pCopyRefCount = reinterpret_cast<long*>(WIL_AllocateMemory(sizeof(long) + cbData));
+            if (cbData > static_cast<size_t>(-1) - MEMORY_ALLOCATION_ALIGNMENT)
+            {
+                return false;
+            }
+            long* pCopyRefCount = reinterpret_cast<long*>(WIL_AllocateMemory(MEMORY_ALLOCATION_ALIGNMENT + cbData));
             if (pCopyRefCount == nullptr)
             {
                 return false;
@@ -2544,7 +2553,7 @@ namespace details
             *pCopyRefCount = 0;
             if (pData != nullptr)
             {
-                memcpy_s(pCopyRefCount + 1, cbData, pData, cbData); // +1 to advance past sizeof(long) counter
+                memcpy_s(payload(pCopyRefCount), cbData, pData, cbData);
             }
             assign(pCopyRefCount, cbData);
             return true;
@@ -2561,7 +2570,7 @@ namespace details
             {
                 *pSize = m_size;
             }
-            return (m_pCopy == nullptr) ? nullptr : (m_pCopy + 1);
+            return (m_pCopy == nullptr) ? nullptr : payload(m_pCopy);
         }
 
         WI_NODISCARD size_t size() const WI_NOEXCEPT
@@ -2576,11 +2585,16 @@ namespace details
 
         WI_NODISCARD bool unique() const WI_NOEXCEPT
         {
-            return ((m_pCopy != nullptr) && (*m_pCopy == 1));
+            return ((m_pCopy != nullptr) && (::InterlockedCompareExchange(m_pCopy, 0, 0) == 1));
         }
 
     private:
-        long* m_pCopy; // pointer to allocation: refcount + data
+        static void* payload(long* allocation) WI_NOEXCEPT
+        {
+            return reinterpret_cast<unsigned char*>(allocation) + MEMORY_ALLOCATION_ALIGNMENT;
+        }
+
+        long* m_pCopy; // reference count followed by padding and data
         size_t m_size; // size of the data from m_pCopy
 
         void assign(_In_opt_ long* pCopy, size_t cbSize) WI_NOEXCEPT
@@ -2728,7 +2742,7 @@ namespace details
 
         WI_NODISCARD bool unique() const WI_NOEXCEPT
         {
-            return ((m_pCopy != nullptr) && (m_pCopy->m_refCount == 1));
+            return ((m_pCopy != nullptr) && (::InterlockedCompareExchange(&m_pCopy->m_refCount, 0, 0) == 1));
         }
 
         WI_NODISCARD object_t* operator->() const WI_NOEXCEPT
@@ -3703,46 +3717,86 @@ public:
     void SetFailureInfo(FailureInfo const& failure) WI_NOEXCEPT
     {
         m_failure.SetFailureInfo(failure);
+        m_what.reset();
     }
 
     //! Provides a string representing the FailureInfo from this exception.
     WI_NODISCARD const char* __CLR_OR_THIS_CALL what() const WI_NOEXCEPT override
     {
+        if (auto cached = m_what.get())
+        {
+            return cached;
+        }
+
+        wchar_t message[2048]{};
+        GetFailureLogString(message, ARRAYSIZE(message), m_failure.GetFailureInfo());
 #if !defined(NONLS) && !defined(NOAPISET)
-        if (!m_what)
+        const int len = WideCharToMultiByte(CP_ACP, 0, message, -1, nullptr, 0, nullptr, nullptr);
+        if (len <= 0)
         {
-            wchar_t message[2048];
-            GetFailureLogString(message, ARRAYSIZE(message), m_failure.GetFailureInfo());
-
-            int len = WideCharToMultiByte(CP_ACP, 0, message, -1, nullptr, 0, nullptr, nullptr);
-            if (!m_what.create(len))
-            {
-                // Allocation failed, return placeholder string.
-                return "WIL Exception";
-            }
-
-            WideCharToMultiByte(CP_ACP, 0, message, -1, static_cast<char*>(m_what.get()), len, nullptr, nullptr);
+            return "WIL Exception";
         }
-        return static_cast<const char*>(m_what.get());
+        auto buffer = static_cast<char*>(WIL_AllocateMemory(static_cast<size_t>(len)));
+        if (buffer && !WideCharToMultiByte(CP_ACP, 0, message, -1, buffer, len, nullptr, nullptr))
+        {
+            WIL_FreeMemory(buffer);
+            buffer = nullptr;
+        }
 #else
-        if (!m_what)
+        auto buffer = static_cast<char*>(WIL_AllocateMemory(1024));
+        if (buffer)
         {
-            wchar_t message[2048];
-            GetFailureLogString(message, ARRAYSIZE(message), m_failure.GetFailureInfo());
-
-            char messageA[1024];
-            wil::details::StringCchPrintfA(messageA, ARRAYSIZE(messageA), "%ws", message);
-            m_what.create(messageA, strlen(messageA) + sizeof(*messageA));
+            wil::details::StringCchPrintfA(buffer, 1024, "%ws", message);
         }
-        return static_cast<const char*>(m_what.get());
 #endif
+        return buffer ? m_what.publish(buffer) : "WIL Exception";
     }
 
     // Relies upon auto-generated copy constructor and assignment operator
 protected:
     // NOLINTBEGIN(misc-non-private-member-variables-in-classes): Historically part of API and too risky to change
     StoredFailureInfo m_failure;           //!< The failure information for this exception
-    mutable details::shared_buffer m_what; //!< The on-demand generated what() string
+    // Publish only fully formatted messages. Copies build their own cache, so copying
+    // an exception concurrently with what() never reads partially initialized state.
+    struct message_cache
+    {
+        message_cache() = default;
+        message_cache(const message_cache&) WI_NOEXCEPT {}
+        message_cache& operator=(const message_cache&) WI_NOEXCEPT
+        {
+            reset();
+            return *this;
+        }
+        ~message_cache() WI_NOEXCEPT { reset(); }
+
+        void reset() WI_NOEXCEPT
+        {
+            if (value)
+            {
+                WIL_FreeMemory(value);
+                value = nullptr;
+            }
+        }
+
+        const char* get() WI_NOEXCEPT
+        {
+            return static_cast<const char*>(::InterlockedCompareExchangePointer(&value, nullptr, nullptr));
+        }
+
+        const char* publish(char* buffer) WI_NOEXCEPT
+        {
+            auto previous = ::InterlockedCompareExchangePointer(&value, buffer, nullptr);
+            if (previous)
+            {
+                WIL_FreeMemory(buffer);
+                return static_cast<const char*>(previous);
+            }
+            return buffer;
+        }
+
+        void* value = nullptr;
+    };
+    mutable message_cache m_what;
     // NOLINTEND(misc-non-private-member-variables-in-classes)
 
     //! Use to produce a custom FailureInfo from an HRESULT (use only when constructing custom exception types).
@@ -3751,6 +3805,7 @@ protected:
         FailureInfo info = {};
         info.type = FailureType::Exception;
         info.hr = hr;
+        info.status = details::HrToNtStatus(hr);
         return info;
     }
 };
@@ -4175,6 +4230,23 @@ namespace details
         throw ResultException(failure);
     }
 
+    // A custom translator returning E_OUTOFMEMORY does not imply std::bad_alloc.
+    inline bool __stdcall IsCaughtBadAlloc() WI_NOEXCEPT
+    {
+        try
+        {
+            throw;
+        }
+        catch (const std::bad_alloc&)
+        {
+            return true;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
     __declspec(noinline) inline ResultStatus __stdcall ResultFromCaughtExceptionInternal(
         _Out_writes_opt_(debugStringChars) PWSTR debugString,
         _When_(debugString != nullptr, _Pre_satisfies_(debugStringChars > 0)) size_t debugStringChars,
@@ -4185,7 +4257,6 @@ namespace details
             *debugString = L'\0';
         }
         *isNormalized = false;
-
         if (details::g_pfnResultFromCaughtException_CppWinRt != nullptr)
         {
             const auto hr = details::g_pfnResultFromCaughtException_CppWinRt(debugString, debugStringChars, isNormalized);
@@ -4418,6 +4489,7 @@ namespace details
         g_pfnRethrow = Rethrow;
         g_pfnThrowResultException = ThrowResultExceptionInternal;
         g_pfnResultFromCaughtExceptionInternal = ResultFromCaughtExceptionInternal;
+        g_pfnIsCaughtBadAlloc = IsCaughtBadAlloc;
         return 1;
     });
 }
@@ -4440,13 +4512,13 @@ namespace details
 //! ~~~~
 //! @param diagnostics  Always pass WI_DIAGNOSTICS_INFO as the first parameter
 //! @param supported    What kind of exceptions you want to support
-//! @param functor      A lambda that accepts no parameters; any return value is ignored
+//! @param functor      A lambda accepting no parameters and returning void or an HRESULT.
 //! @return             S_OK on success (no exception thrown) or an error based upon the exception thrown
 template <typename Functor>
 __forceinline HRESULT ResultFromException(const DiagnosticsInfo& diagnostics, SupportedExceptions supported, Functor&& functor) WI_NOEXCEPT
 {
-    static_assert(details::functor_tag<ErrorReturn::None, Functor>::value != details::tag_return_other::value, "Functor must return void or HRESULT");
-    typename details::functor_tag<ErrorReturn::None, Functor>::template functor_wrapper<Functor> functorObject(
+    static_assert(details::functor_tag<ErrorReturn::Auto, Functor>::value != details::tag_return_other::value, "Functor must return void or HRESULT");
+    typename details::functor_tag<ErrorReturn::Auto, Functor>::template functor_wrapper<Functor> functorObject(
         wistd::forward<Functor>(functor));
 
     return wil::details::ResultFromException(diagnostics, supported, functorObject);
@@ -4927,7 +4999,8 @@ namespace details
         ResultStatus resultPair;
         if (details::g_pfnResultFromCaughtExceptionInternal)
         {
-            resultPair = details::g_pfnResultFromCaughtExceptionInternal(debugString + length, debugStringChars - length, &isNormalized);
+            resultPair = details::g_pfnResultFromCaughtExceptionInternal(
+                debugString + length, debugStringChars - length, &isNormalized);
         }
 
         const bool known = (FAILED(resultPair.hr));
@@ -4941,6 +5014,8 @@ namespace details
 
         if ((supported == SupportedExceptions::None) || ((supported == SupportedExceptions::Known) && !known) ||
             ((supported == SupportedExceptions::Thrown) && !isNormalized) ||
+            ((supported == SupportedExceptions::ThrownOrAlloc) && !isNormalized &&
+             !(g_pfnIsCaughtBadAlloc && g_pfnIsCaughtBadAlloc())) ||
             ((supported == SupportedExceptions::Default) && !known && g_fResultFailFastUnknownExceptions))
         {
             // By default WIL will issue a fail fast for unrecognized exception types.  Wil recognizes any std::exception or
@@ -4971,7 +5046,8 @@ namespace details
         ResultStatus resultPair;
         if (details::g_pfnResultFromCaughtExceptionInternal)
         {
-            resultPair = details::g_pfnResultFromCaughtExceptionInternal(debugString + length, debugStringChars - length, &isNormalized);
+            resultPair = details::g_pfnResultFromCaughtExceptionInternal(
+                debugString + length, debugStringChars - length, &isNormalized);
         }
 
         const bool known = (FAILED(resultPair.hr));
@@ -4985,6 +5061,8 @@ namespace details
 
         if ((supported == SupportedExceptions::None) || ((supported == SupportedExceptions::Known) && !known) ||
             ((supported == SupportedExceptions::Thrown) && !isNormalized) ||
+            ((supported == SupportedExceptions::ThrownOrAlloc) && !isNormalized &&
+             !(g_pfnIsCaughtBadAlloc && g_pfnIsCaughtBadAlloc())) ||
             ((supported == SupportedExceptions::Default) && !known && g_fResultFailFastUnknownExceptions))
         {
             // By default WIL will issue a fail fast for unrecognized exception types.  Wil recognizes any std::exception or
@@ -5056,6 +5134,7 @@ namespace details
         va_list argList;
         va_start(argList, formatString);
         ReportFailure_Msg<T>(__R_FN_CALL_FULL, ResultStatus::FromResult(hr), formatString, argList);
+        va_end(argList);
     }
 
     template <FailureType T>
@@ -5503,6 +5582,7 @@ namespace details
         va_start(argList, formatString);
         wchar_t message[2048];
         PrintLoggingMessage(message, ARRAYSIZE(message), formatString, argList);
+        va_end(argList);
 
         __R_FN_LOCALS_RA;
         ReportFailure_CustomExceptionHelper(exception, __R_FN_CALL_FULL, message);
@@ -5567,6 +5647,7 @@ namespace details
             va_start(argList, formatString);
             __R_FN_LOCALS;
             wil::details::ReportFailure_HrMsg<FailureType::Return>(__R_DIRECT_FN_CALL hr, formatString, argList);
+            va_end(argList);
         }
 
         _Success_(true)
@@ -5577,7 +5658,9 @@ namespace details
             va_list argList;
             va_start(argList, formatString);
             __R_FN_LOCALS;
-            return wil::details::ReportFailure_Win32Msg<FailureType::Return>(__R_DIRECT_FN_CALL err, formatString, argList);
+            const auto result = wil::details::ReportFailure_Win32Msg<FailureType::Return>(__R_DIRECT_FN_CALL err, formatString, argList);
+            va_end(argList);
+            return result;
         }
 
         _Success_(true)
@@ -5588,7 +5671,9 @@ namespace details
             va_list argList;
             va_start(argList, formatString);
             __R_FN_LOCALS;
-            return wil::details::ReportFailure_GetLastErrorHrMsg<FailureType::Return>(__R_DIRECT_FN_CALL formatString, argList);
+            const auto result = wil::details::ReportFailure_GetLastErrorHrMsg<FailureType::Return>(__R_DIRECT_FN_CALL formatString, argList);
+            va_end(argList);
+            return result;
         }
 
         _Success_(true)
@@ -5599,7 +5684,9 @@ namespace details
             va_list argList;
             va_start(argList, formatString);
             __R_FN_LOCALS;
-            return wil::details::ReportFailure_NtStatusMsg<FailureType::Return>(__R_DIRECT_FN_CALL status, formatString, argList);
+            const auto result = wil::details::ReportFailure_NtStatusMsg<FailureType::Return>(__R_DIRECT_FN_CALL status, formatString, argList);
+            va_end(argList);
+            return result;
         }
 
 #ifdef WIL_ENABLE_EXCEPTIONS
@@ -5609,7 +5696,9 @@ namespace details
             va_list argList;
             va_start(argList, formatString);
             __R_FN_LOCALS;
-            return wil::details::ReportFailure_CaughtExceptionMsg<FailureType::Return>(__R_DIRECT_FN_CALL formatString, argList);
+            const auto result = wil::details::ReportFailure_CaughtExceptionMsg<FailureType::Return>(__R_DIRECT_FN_CALL formatString, argList);
+            va_end(argList);
+            return result;
         }
 #endif
 
@@ -5879,6 +5968,7 @@ namespace details
             va_start(argList, formatString);
             __R_FN_LOCALS;
             wil::details::ReportFailure_HrMsg<FailureType::Log>(__R_DIRECT_FN_CALL hr, formatString, argList);
+            va_end(argList);
             return hr;
         }
 
@@ -5889,6 +5979,7 @@ namespace details
             va_start(argList, formatString);
             __R_FN_LOCALS;
             wil::details::ReportFailure_Win32Msg<FailureType::Log>(__R_DIRECT_FN_CALL err, formatString, argList);
+            va_end(argList);
             return err;
         }
 
@@ -5898,7 +5989,9 @@ namespace details
             va_list argList;
             va_start(argList, formatString);
             __R_FN_LOCALS;
-            return wil::details::ReportFailure_GetLastErrorMsg<FailureType::Log>(__R_DIRECT_FN_CALL formatString, argList);
+            const auto result = wil::details::ReportFailure_GetLastErrorMsg<FailureType::Log>(__R_DIRECT_FN_CALL formatString, argList);
+            va_end(argList);
+            return result;
         }
 
         _Post_satisfies_(return == status) __R_DIRECT_METHOD(NTSTATUS, Log_NtStatusMsg)(
@@ -5908,6 +6001,7 @@ namespace details
             va_start(argList, formatString);
             __R_FN_LOCALS;
             wil::details::ReportFailure_NtStatusMsg<FailureType::Log>(__R_DIRECT_FN_CALL status, formatString, argList);
+            va_end(argList);
             return status;
         }
 
@@ -5918,7 +6012,9 @@ namespace details
             va_list argList;
             va_start(argList, formatString);
             __R_FN_LOCALS;
-            return wil::details::ReportFailure_CaughtExceptionMsg<FailureType::Log>(__R_DIRECT_FN_CALL formatString, argList);
+            const auto result = wil::details::ReportFailure_CaughtExceptionMsg<FailureType::Log>(__R_DIRECT_FN_CALL formatString, argList);
+            va_end(argList);
+            return result;
         }
 #endif
 
@@ -5965,6 +6061,7 @@ namespace details
                 va_list argList;
                 va_start(argList, formatString);
                 __R_CALL_INTERNAL_NOINLINE_METHOD(_Log_HrMsg)(__R_CONDITIONAL_NOINLINE_FN_CALL hr, formatString, argList);
+                va_end(argList);
             }
             return hr;
         }
@@ -5977,6 +6074,7 @@ namespace details
                 va_list argList;
                 va_start(argList, formatString);
                 __R_CALL_INTERNAL_NOINLINE_METHOD(_Log_GetLastErrorMsg)(__R_CONDITIONAL_NOINLINE_FN_CALL formatString, argList);
+                va_end(argList);
             }
             return ret;
         }
@@ -5989,6 +6087,7 @@ namespace details
                 va_list argList;
                 va_start(argList, formatString);
                 __R_CALL_INTERNAL_NOINLINE_METHOD(_Log_Win32Msg)(__R_CONDITIONAL_NOINLINE_FN_CALL err, formatString, argList);
+                va_end(argList);
             }
             return err;
         }
@@ -6001,6 +6100,7 @@ namespace details
                 va_list argList;
                 va_start(argList, formatString);
                 __R_CALL_INTERNAL_NOINLINE_METHOD(_Log_GetLastErrorMsg)(__R_CONDITIONAL_NOINLINE_FN_CALL formatString, argList);
+                va_end(argList);
             }
             return handle;
         }
@@ -6013,6 +6113,7 @@ namespace details
                 va_list argList;
                 va_start(argList, formatString);
                 __R_CALL_INTERNAL_NOINLINE_METHOD(_Log_GetLastErrorMsg)(__R_CONDITIONAL_NOINLINE_FN_CALL formatString, argList);
+                va_end(argList);
             }
             return handle;
         }
@@ -6027,6 +6128,7 @@ namespace details
                 va_start(argList, formatString);
                 __R_CALL_INTERNAL_NOINLINE_METHOD(_Log_NullAllocMsg)
                 (__R_CONDITIONAL_NOINLINE_FN_CALL_ONLY, formatString, argList);
+                va_end(argList);
             }
             return pointer;
         }
@@ -6041,6 +6143,7 @@ namespace details
                 va_start(argList, formatString);
                 __R_CALL_INTERNAL_NOINLINE_METHOD(_Log_NullAllocMsg)
                 (__R_CONDITIONAL_NOINLINE_FN_CALL_ONLY, formatString, argList);
+                va_end(argList);
             }
         }
 
@@ -6052,6 +6155,7 @@ namespace details
                 va_list argList;
                 va_start(argList, formatString);
                 __R_CALL_INTERNAL_NOINLINE_METHOD(_Log_HrMsg)(__R_CONDITIONAL_NOINLINE_FN_CALL hr, formatString, argList);
+                va_end(argList);
             }
             return condition;
         }
@@ -6064,6 +6168,7 @@ namespace details
                 va_list argList;
                 va_start(argList, formatString);
                 __R_CALL_INTERNAL_NOINLINE_METHOD(_Log_HrMsg)(__R_CONDITIONAL_NOINLINE_FN_CALL hr, formatString, argList);
+                va_end(argList);
             }
             return condition;
         }
@@ -6077,6 +6182,7 @@ namespace details
                 va_list argList;
                 va_start(argList, formatString);
                 __R_CALL_INTERNAL_NOINLINE_METHOD(_Log_HrMsg)(__R_CONDITIONAL_NOINLINE_FN_CALL hr, formatString, argList);
+                va_end(argList);
             }
             return pointer;
         }
@@ -6090,6 +6196,7 @@ namespace details
                 va_list argList;
                 va_start(argList, formatString);
                 __R_CALL_INTERNAL_NOINLINE_METHOD(_Log_HrMsg)(__R_CONDITIONAL_NOINLINE_FN_CALL hr, formatString, argList);
+                va_end(argList);
             }
         }
 
@@ -6101,6 +6208,7 @@ namespace details
                 va_list argList;
                 va_start(argList, formatString);
                 __R_CALL_INTERNAL_NOINLINE_METHOD(_Log_GetLastErrorMsg)(__R_CONDITIONAL_NOINLINE_FN_CALL formatString, argList);
+                va_end(argList);
             }
             return condition;
         }
@@ -6113,6 +6221,7 @@ namespace details
                 va_list argList;
                 va_start(argList, formatString);
                 __R_CALL_INTERNAL_NOINLINE_METHOD(_Log_GetLastErrorMsg)(__R_CONDITIONAL_NOINLINE_FN_CALL formatString, argList);
+                va_end(argList);
             }
             return condition;
         }
@@ -6126,6 +6235,7 @@ namespace details
                 va_list argList;
                 va_start(argList, formatString);
                 __R_CALL_INTERNAL_NOINLINE_METHOD(_Log_GetLastErrorMsg)(__R_CONDITIONAL_NOINLINE_FN_CALL formatString, argList);
+                va_end(argList);
             }
             return pointer;
         }
@@ -6139,6 +6249,7 @@ namespace details
                 va_list argList;
                 va_start(argList, formatString);
                 __R_CALL_INTERNAL_NOINLINE_METHOD(_Log_GetLastErrorMsg)(__R_CONDITIONAL_NOINLINE_FN_CALL formatString, argList);
+                va_end(argList);
             }
         }
 
@@ -6151,6 +6262,7 @@ namespace details
                 va_start(argList, formatString);
                 __R_CALL_INTERNAL_NOINLINE_METHOD(_Log_NtStatusMsg)
                 (__R_CONDITIONAL_NOINLINE_FN_CALL status, formatString, argList);
+                va_end(argList);
             }
             return status;
         }
@@ -6188,6 +6300,7 @@ namespace details
                     va_list argList;
                     va_start(argList, formatString);
                     __R_CALL_INTERNAL_NOINLINE_METHOD(_Log_HrMsg)(__R_CONDITIONAL_LAZY_REPORT_FN_CALL hr, formatString, argList);
+                    va_end(argList);
                 }
             };
 
@@ -6203,6 +6316,7 @@ namespace details
                     va_start(argList, formatString);
                     ::SetLastError(lastError); // The message arguments ran after the conditional method read it
                     __R_CALL_INTERNAL_NOINLINE_METHOD(_Log_GetLastErrorMsg)(__R_CONDITIONAL_LAZY_REPORT_FN_CALL formatString, argList);
+                    va_end(argList);
                 }
             };
 
@@ -6217,6 +6331,7 @@ namespace details
                     va_list argList;
                     va_start(argList, formatString);
                     __R_CALL_INTERNAL_NOINLINE_METHOD(_Log_Win32Msg)(__R_CONDITIONAL_LAZY_REPORT_FN_CALL err, formatString, argList);
+                    va_end(argList);
                 }
             };
 
@@ -6231,6 +6346,7 @@ namespace details
                     va_list argList;
                     va_start(argList, formatString);
                     __R_CALL_INTERNAL_NOINLINE_METHOD(_Log_NtStatusMsg)(__R_CONDITIONAL_LAZY_REPORT_FN_CALL status, formatString, argList);
+                    va_end(argList);
                 }
             };
         } // namespace __R_LAZY_NS_NAME

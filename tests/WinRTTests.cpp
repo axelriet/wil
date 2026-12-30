@@ -578,7 +578,9 @@ TEST_CASE("WinRTTests::WaitForCompletionTimeout", "[winrt][wait_for_completion]"
     auto asyncOp = static_cast<IAsyncOperation<bool>*>(op.Get());
 
     bool timedOut = false;
-    REQUIRE_SUCCEEDED(wil::wait_for_completion_or_timeout_nothrow(asyncOp, 1, &timedOut));
+    boolean value = true;
+    REQUIRE_SUCCEEDED(wil::wait_for_completion_or_timeout_nothrow(asyncOp, &value, 1, &timedOut));
+    REQUIRE_FALSE(value);
     REQUIRE(timedOut);
 }
 
@@ -1175,4 +1177,25 @@ TEST_CASE("WinRTTests::TwoPhaseConstructor", "[winrt][hstring]")
 
     wil::unique_hstring promoted{maker.Promote()};
     REQUIRE(wcscmp(L"leftright", str_raw_ptr(promoted)) == 0);
+}
+
+TEST_CASE("WinRTTests::SynchronousOperationRetainsHString", "[winrt]")
+{
+    HString input;
+    REQUIRE_SUCCEEDED(input.Set(L"owned"));
+    ComPtr<IAsyncOperation<HSTRING>> operation;
+    REQUIRE_SUCCEEDED(wil::make_synchronous_async_operation_nothrow(operation.GetAddressOf(), input.Get()));
+    input.Release();
+    REQUIRE_SUCCEEDED(operation->put_Completed(nullptr));
+    HString output;
+    REQUIRE_SUCCEEDED(operation->GetResults(output.GetAddressOf()));
+    operation.Reset();
+    REQUIRE(wcscmp(output.GetRawBuffer(nullptr), L"owned") == 0);
+}
+
+TEST_CASE("WinRTTests::CanceledOperationHasFailureCode", "[winrt]")
+{
+    auto op = Make<FakeAsyncOperation<int>>();
+    REQUIRE(op);
+    REQUIRE(wil::details::GetCompletionError(op.Get(), AsyncStatus::Canceled) == HRESULT_FROM_WIN32(ERROR_CANCELLED));
 }

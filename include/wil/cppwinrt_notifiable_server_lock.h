@@ -25,6 +25,9 @@
 #include <combaseapi.h>
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <atomic>
+#include <synchapi.h>
 
 namespace wil
 {
@@ -32,29 +35,53 @@ struct notifiable_server_lock
 {
     uint32_t operator++() noexcept
     {
+        ++m_count;
         return CoAddRefServerProcess();
     }
 
-    uint32_t operator--()
+    explicit operator bool() const noexcept
+    {
+        return m_count.load() != 0;
+    }
+
+    uint32_t operator--() noexcept
     {
         const auto ref = CoReleaseServerProcess();
-        if (ref == 0 && notifier)
+        if (ref == 0)
         {
-            notifier();
+            // Hold a snapshot so the notifier can replace itself without deadlocking.
+            ::AcquireSRWLockShared(&m_lock);
+            auto callback = m_notifier;
+            ::ReleaseSRWLockShared(&m_lock);
+            if (callback && *callback)
+            {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+                try
+                {
+                    (*callback)();
+                }
+                catch (...)
+                {
+                    // Notification is best-effort and cannot throw through IUnknown::Release.
+                }
+#else
+                (*callback)();
+#endif
+            }
         }
-
+        --m_count;
         return ref;
     }
 
     template <typename Func>
     void set_notifier(Func&& func)
     {
-        notifier = std::forward<Func>(func);
+        replace_notifier(std::make_shared<std::function<void()>>(std::forward<Func>(func)));
     }
 
     void set_notifier(std::nullptr_t) noexcept
     {
-        notifier = nullptr;
+        replace_notifier(nullptr);
     }
 
     static notifiable_server_lock& instance() noexcept
@@ -66,7 +93,16 @@ struct notifiable_server_lock
 private:
     notifiable_server_lock() = default;
 
-    std::function<void()> notifier;
+    void replace_notifier(std::shared_ptr<std::function<void()>> next) noexcept
+    {
+        ::AcquireSRWLockExclusive(&m_lock);
+        m_notifier.swap(next);
+        ::ReleaseSRWLockExclusive(&m_lock);
+    }
+
+    SRWLOCK m_lock = SRWLOCK_INIT;
+    std::atomic<uint32_t> m_count{0};
+    std::shared_ptr<std::function<void()>> m_notifier;
 };
 } // namespace wil
 

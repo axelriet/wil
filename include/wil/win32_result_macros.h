@@ -37,7 +37,30 @@ FORCEINLINE long __WIN32_FROM_HRESULT(HRESULT hr)
     {
         return ERROR_SUCCESS;
     }
-    return HRESULT_FACILITY(hr) == FACILITY_WIN32 ? HRESULT_CODE(hr) : hr;
+    if (hr & FACILITY_NT_BIT)
+    {
+        const auto status = static_cast<NTSTATUS>(hr & ~FACILITY_NT_BIT);
+        if (status == static_cast<NTSTATUS>(0xc0000022))
+        {
+            return ERROR_ACCESS_DENIED;
+        }
+        hr = wil::details::NtStatusToHr(status);
+    }
+    if (HRESULT_FACILITY(hr) == FACILITY_WIN32 && HRESULT_CODE(hr) != 0)
+    {
+        return HRESULT_CODE(hr);
+    }
+    switch (hr)
+    {
+    case E_POINTER:
+        return ERROR_INVALID_ADDRESS;
+    case E_ABORT:
+        return ERROR_CANCELLED;
+    case E_NOTIMPL:
+        return ERROR_CALL_NOT_IMPLEMENTED;
+    default:
+        return ERROR_INTERNAL_ERROR;
+    }
 }
 /// @endcond
 

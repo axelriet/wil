@@ -4146,6 +4146,9 @@ static void DoArgvToCommandLineTest(
 
 TEST_CASE("WindowsInternalTests::ArgvToCommandLine", "[win32_helpers]")
 {
+    const std::vector<std::string> empty;
+    REQUIRE(wil::ArgvToCommandLine(empty, wil::ArgvToCommandLineFlags::ForceQuotes).empty());
+
     // NOTE: CommandLineToArgvW makes the assumption that the first argument is an executable name, and thefefore must
     // be a valid NTFS path. This enables special handling when the first argument is a quoted string since NTFS paths
     // cannot contain embedded quotation characters. This allows CommandLineToArgvW to make an optimization for the

@@ -52,7 +52,16 @@ namespace details
     // error space. If the incoming exception code isn't an HRESULT, wrap it.
     constexpr HRESULT map_rpc_exception(DWORD code)
     {
-        return IS_ERROR(code) ? code : __HRESULT_FROM_WIN32(code);
+        if (code == 0)
+        {
+            return E_UNEXPECTED;
+        }
+        // NT error statuses have severity 11. Preserve already wrapped statuses and HRESULTs.
+        if ((code & 0xf0000000UL) == 0xc0000000UL)
+        {
+            return HRESULT_FROM_NT(code);
+        }
+        return IS_ERROR(code) ? static_cast<HRESULT>(code) : __HRESULT_FROM_WIN32(code);
     }
 } // namespace details
 /// @endcond

@@ -222,7 +222,9 @@ namespace network
 
         // format_complete_address_nothrow() prints the IP address as well as the scope id and port values
         HRESULT format_complete_address_nothrow(socket_address_wstring& address) const WI_NOEXCEPT;
+#if defined(_WINSOCK_DEPRECATED_NO_WARNINGS)
         HRESULT format_complete_address_nothrow(socket_address_string& address) const WI_NOEXCEPT;
+#endif
 
 #if (WIL_USE_STL && defined(WIL_ENABLE_EXCEPTIONS)) || defined(WIL_DOXYGEN)
         WI_NODISCARD ::std::wstring format_address() const;
@@ -304,7 +306,7 @@ namespace network
         using iterator_category = ::std::forward_iterator_tag;
 #endif
         using value_type = ::wil::network::socket_address;
-        using difference_type = size_t;
+        using difference_type = ptrdiff_t;
         using distance_type = ptrdiff_t;
         using pointer = const ::wil::network::socket_address*;
         using reference = const ::wil::network::socket_address&;
@@ -790,9 +792,8 @@ namespace network
         }
 
         default:
-            // if not AF_INET or AF_INET6, and families don't match
-            // then just raw memcmp the largest field of the union (v6)
-            return ::memcmp(&lhs.m_sockaddr.Ipv6, &rhs.m_sockaddr.Ipv6, sizeof(SOCKADDR_IN6)) < 0;
+            // Equal, unrecognized families are ordered by their complete representation.
+            return ::memcmp(&lhs.m_sockaddr, &rhs.m_sockaddr, sizeof(lhs.m_sockaddr));
         }
     }
 
@@ -943,7 +944,7 @@ namespace network
 
         if (family() == AF_INET6)
         {
-            m_sockaddr.Ipv6.sin6_scope_id = ::htonl(scopeId);
+            m_sockaddr.Ipv6.sin6_scope_id = scopeId;
         }
     }
 
@@ -1053,18 +1054,18 @@ namespace network
 
     inline HRESULT socket_address::reset_address_nothrow(PCWSTR address) WI_NOEXCEPT
     {
-        PCWSTR terminator_unused;
+        PCWSTR terminator;
 
         reset(AF_INET);
         constexpr BOOLEAN strict_string{TRUE};
-        if (RtlIpv4StringToAddressW(address, strict_string, &terminator_unused, in_addr()) == 0)
+        if (RtlIpv4StringToAddressW(address, strict_string, &terminator, in_addr()) == 0 && *terminator == 0)
         {
             m_sockaddr.si_family = AF_INET;
             return S_OK;
         }
 
         reset(AF_INET6);
-        if (RtlIpv6StringToAddressW(address, &terminator_unused, in6_addr()) == 0)
+        if (RtlIpv6StringToAddressW(address, &terminator, in6_addr()) == 0 && *terminator == 0)
         {
             m_sockaddr.si_family = AF_INET6;
             return S_OK;
@@ -1076,18 +1077,18 @@ namespace network
 
     inline HRESULT socket_address::reset_address_nothrow(PCSTR address) WI_NOEXCEPT
     {
-        PCSTR terminator_unused;
+        PCSTR terminator;
 
         reset(AF_INET);
         constexpr BOOLEAN strict_string{TRUE};
-        if (RtlIpv4StringToAddressA(address, strict_string, &terminator_unused, in_addr()) == 0)
+        if (RtlIpv4StringToAddressA(address, strict_string, &terminator, in_addr()) == 0 && *terminator == 0)
         {
             m_sockaddr.si_family = AF_INET;
             return S_OK;
         }
 
         reset(AF_INET6);
-        if (RtlIpv6StringToAddressA(address, &terminator_unused, in6_addr()) == 0)
+        if (RtlIpv6StringToAddressA(address, &terminator, in6_addr()) == 0 && *terminator == 0)
         {
             m_sockaddr.si_family = AF_INET6;
             return S_OK;
@@ -1253,7 +1254,7 @@ namespace network
         case AF_INET:
             return 0;
         case AF_INET6:
-            return ::ntohl(m_sockaddr.Ipv6.sin6_scope_id);
+            return m_sockaddr.Ipv6.sin6_scope_id;
         default:
             WI_ASSERT_MSG(false, "Unknown address family");
             return 0;

@@ -358,15 +358,25 @@ namespace details_abi
 
         T* GetShared() WI_NOEXCEPT
         {
-            if (!m_data)
+            auto slot = reinterpret_cast<PVOID volatile*>(&m_data);
+            auto data = static_cast<ProcessLocalStorageData<T>*>(::InterlockedCompareExchangePointer(slot, nullptr, nullptr));
+            if (!data)
             {
-                ProcessLocalStorageData<T>* localTemp = nullptr;
-                if (SUCCEEDED(ProcessLocalStorageData<T>::Acquire(m_staticNameWithVersion, &localTemp)) && !m_data)
+                ProcessLocalStorageData<T>* acquired = nullptr;
+                if (SUCCEEDED(ProcessLocalStorageData<T>::Acquire(m_staticNameWithVersion, &acquired)))
                 {
-                    m_data = localTemp;
+                    data = static_cast<ProcessLocalStorageData<T>*>(::InterlockedCompareExchangePointer(slot, acquired, nullptr));
+                    if (data)
+                    {
+                        acquired->Release();
+                    }
+                    else
+                    {
+                        data = acquired;
+                    }
                 }
             }
-            return m_data ? m_data->GetData() : nullptr;
+            return data ? data->GetData() : nullptr;
         }
 
     private:
@@ -765,22 +775,15 @@ Most people will never need to do this explicitly as failure information is auto
 process when errors are encountered naturally through the WIL macros. */
 inline void SetLastError(const wil::FailureInfo& info)
 {
-    static volatile unsigned int lastThread = 0;
-    auto threadId = ::GetCurrentThreadId();
-    if (lastThread != threadId)
+    static thread_local bool reporting = false;
+    if (!reporting)
     {
-        static volatile long depth = 0;
-        if (::InterlockedIncrementNoFence(&depth) < 4)
+        reporting = true;
+        if (auto data = details_abi::GetThreadLocalData(false))
         {
-            lastThread = threadId;
-            auto data = details_abi::GetThreadLocalData(false); // false = avoids allocation if not already present
-            if (data)
-            {
-                data->SetLastError(info);
-            }
-            lastThread = 0;
+            data->SetLastError(info);
         }
-        ::InterlockedDecrementNoFence(&depth);
+        reporting = false;
     }
 }
 
@@ -932,6 +935,26 @@ namespace details
         CallContextInfo* CallContextInfo()
         {
             return m_pCallContext;
+        }
+
+        // Replace a node in place, preserving the order of nested contexts.
+        void TransferWatchingFrom(ThreadFailureCallbackHolder& other) WI_NOEXCEPT
+        {
+            __FAIL_FAST_IMMEDIATE_ASSERT__(!IsWatching());
+            if (other.IsWatching())
+            {
+                __FAIL_FAST_IMMEDIATE_ASSERT__(other.m_threadId == ::GetCurrentThreadId());
+                auto link = other.m_ppThreadList;
+                while (*link != &other)
+                {
+                    __FAIL_FAST_IMMEDIATE_ASSERT__(*link != nullptr);
+                    link = &(*link)->m_pNext;
+                }
+                m_ppThreadList = wistd::exchange(other.m_ppThreadList, nullptr);
+                m_pNext = wistd::exchange(other.m_pNext, nullptr);
+                m_threadId = wistd::exchange(other.m_threadId, 0u);
+                *link = this;
+            }
         }
 
         void StartWatching()
@@ -1100,8 +1123,9 @@ namespace details
 
         ThreadFailureCallbackFn(_Inout_ ThreadFailureCallbackFn&& other) WI_NOEXCEPT
             : m_errorFunction(wistd::move(other.m_errorFunction)),
-              m_callbackHolder(this, other.m_callbackHolder.CallContextInfo())
+              m_callbackHolder(this, other.m_callbackHolder.CallContextInfo(), false)
         {
+            m_callbackHolder.TransferWatchingFrom(other.m_callbackHolder);
         }
 
         bool NotifyFailure(FailureInfo const& failure) WI_NOEXCEPT override
@@ -1247,13 +1271,19 @@ public:
     {
     }
 
-    ThreadFailureCache(ThreadFailureCache&& rhs) WI_NOEXCEPT : m_failure(wistd::move(rhs.m_failure)), m_callbackHolder(this)
+    ThreadFailureCache(ThreadFailureCache&& rhs) WI_NOEXCEPT : m_failure(wistd::move(rhs.m_failure)), m_callbackHolder(this, nullptr, false)
     {
+        m_callbackHolder.TransferWatchingFrom(rhs.m_callbackHolder);
     }
 
     ThreadFailureCache& operator=(ThreadFailureCache&& rhs) WI_NOEXCEPT
     {
-        m_failure = wistd::move(rhs.m_failure);
+        if (this != &rhs)
+        {
+            m_callbackHolder.SetWatching(false);
+            m_failure = wistd::move(rhs.m_failure);
+            m_callbackHolder.TransferWatchingFrom(rhs.m_callbackHolder);
+        }
         return *this;
     }
 

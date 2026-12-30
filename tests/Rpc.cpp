@@ -4,6 +4,10 @@
 
 #include <wil/rpc_helpers.h>
 
+static_assert(wil::details::map_rpc_exception(0) == E_UNEXPECTED, "A raised exception must fail");
+static_assert(wil::details::map_rpc_exception(0xc0000022) == HRESULT_FROM_NT(0xc0000022), "Preserve NT status");
+static_assert(wil::details::map_rpc_exception(static_cast<DWORD>(E_ACCESSDENIED)) == E_ACCESSDENIED, "Preserve HRESULT");
+
 static void RpcMethodReturnsVoid(ULONG toRaise)
 {
     if (toRaise)

@@ -159,7 +159,9 @@ namespace details
             va_list argList;
             va_start(argList, formatString);
             __R_FN_LOCALS;
-            return wil::details::ReportStatus_CaughtExceptionMsg<FailureType::Return>(__R_DIRECT_FN_CALL formatString, argList);
+            const auto result = wil::details::ReportStatus_CaughtExceptionMsg<FailureType::Return>(__R_DIRECT_FN_CALL formatString, argList);
+            va_end(argList);
+            return result;
         }
 #endif
     } // namespace __R_NS_NAME

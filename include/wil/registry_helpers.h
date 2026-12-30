@@ -140,6 +140,10 @@ namespace reg
         template <class InputIt, class Fn>
         void walk_multistring(const InputIt& first, const InputIt& last, Fn func)
         {
+            if (first == last)
+            {
+                return;
+            }
             auto current = first;
             const auto end_iterator = last;
             const auto last_null = (end_iterator - 1);
@@ -208,8 +212,7 @@ namespace reg
         /**
          * @brief A translation function taking iterators referencing wchar_t characters and returns extracted individual
          *        std::wstring objects. The translation follows the rules for how MULTI_SZ registry value can be formatted,
-         *        notably with embedded null characters. Note that this conversion avoids returning empty std::wstring objects
-         *        even though the input may contain contiguous null wchar_t values
+         *        including empty elements between consecutive nulls. Only the final terminator is skipped.
          * @tparam InputIt An iterator type that reference a container that holds wchar_t characters to translate into individual
          *         strings
          * @param first An iterator referencing to the beginning of the target container (like a std::begin iterator)
@@ -219,6 +222,10 @@ namespace reg
         template <class InputIt>
         ::std::vector<::std::wstring> get_wstring_vector_from_multistring(const InputIt& first, const InputIt& last)
         {
+            if (first == last)
+            {
+                return {};
+            }
             if (last - first < 3)
             {
                 // it doesn't have the required 2 terminating null characters - return an empty string
@@ -274,45 +281,36 @@ namespace reg
         /**
          * @brief A translation function taking iterators referencing wchar_t characters and returns extracted individual
          *        wil::unique_cotaskmem_string objects. The translation follows the rules for how MULTI_SZ registry value can be
-         *        formatted, notably with embedded null characters. Note that this conversion avoids returning empty
-         *        wil::unique_cotaskmem_string objects even though the input may contain contiguous null wchar_t values
+         *        formatted, preserving empty elements between consecutive nulls like the vector overload.
+         * @return S_OK on success or E_OUTOFMEMORY with an empty output if any allocation fails.
          * @tparam InputIt An iterator type that reference a container that holds wchar_t characters to translate into individual
          *         strings
          * @param first An iterator referencing to the beginning of the target container (like a std::begin iterator)
          * @param last An iterator referencing one-past-the-end of the target container (like a std::end iterator)
          * @param cotaskmem_array The [out] wil::unique_cotaskmem_array_ptr<wil::unique_cotaskmem_string> to contain the array of
          *         strings. A wil::unique_cotaskmem_array_ptr<wil::unique_cotaskmem_string> of the extracted strings from the
-         *         input container of wchar_t characters. An empty wil::unique_cotaskmem_array_ptr should be translated as out-of
-         *         memory as there should always be at least one wil::unique_cotaskmem_string
+         *         input container of wchar_t characters.
          */
         template <class InputIt>
-        void get_cotaskmemstring_array_from_multistring_nothrow(
+        HRESULT get_cotaskmemstring_array_from_multistring_nothrow(
             const InputIt& first, const InputIt& last, ::wil::unique_cotaskmem_array_ptr<::wil::unique_cotaskmem_string>& cotaskmem_array) WI_NOEXCEPT
         {
+            cotaskmem_array.reset();
+            if (first == last)
+            {
+                return S_OK;
+            }
+
+            // Preserve WIL's representation of a short MULTI_SZ as one empty string.
             if (last - first < 3)
             {
-                // it doesn't have the required 2 terminating null characters - return an empty string
-                *cotaskmem_array.addressof() = static_cast<PWSTR*>(::CoTaskMemAlloc(sizeof(PWSTR) * 1));
-                if (cotaskmem_array)
-                {
-                    auto new_string = ::wil::make_cotaskmem_string_nothrow(L"");
-                    if (new_string)
-                    {
-                        *cotaskmem_array.size_address() = 1;
-                        cotaskmem_array[0] = new_string.release();
-                    }
-                    else
-                    {
-                        // oom will return an empty array
-                        cotaskmem_array.reset();
-                    }
-                }
-                else
-                {
-                    // oom will return an empty array
-                    cotaskmem_array.reset();
-                }
-                return;
+                auto empty = ::wil::make_cotaskmem_string_nothrow(L"");
+                RETURN_IF_NULL_ALLOC(empty);
+                auto strings = static_cast<PWSTR*>(::CoTaskMemAlloc(sizeof(PWSTR)));
+                RETURN_IF_NULL_ALLOC(strings);
+                strings[0] = empty.release();
+                cotaskmem_array.reset(strings, 1);
+                return S_OK;
             }
 
             // we must first count the # of strings for the array
@@ -321,32 +319,35 @@ namespace reg
                 ++arraySize;
             });
 
-            // allocate the array size necessary to hold all the unique_cotaskmem_strings
-            *cotaskmem_array.addressof() = static_cast<PWSTR*>(::CoTaskMemAlloc(sizeof(PWSTR) * arraySize));
-            if (!cotaskmem_array)
+            if (!arraySize)
             {
-                // oom will return an empty array
-                cotaskmem_array.reset();
-                return;
+                return S_OK;
             }
-
-            *cotaskmem_array.size_address() = arraySize;
-            ZeroMemory(cotaskmem_array.data(), sizeof(PWSTR) * arraySize);
+            RETURN_HR_IF(E_OUTOFMEMORY, arraySize > static_cast<size_t>(-1) / sizeof(PWSTR));
+            auto strings = static_cast<PWSTR*>(::CoTaskMemAlloc(sizeof(PWSTR) * arraySize));
+            RETURN_IF_NULL_ALLOC(strings);
+            ZeroMemory(strings, sizeof(PWSTR) * arraySize);
+            ::wil::unique_cotaskmem_array_ptr<::wil::unique_cotaskmem_string> parsed(strings, arraySize);
 
             size_t arrayOffset = 0;
+            HRESULT hr = S_OK;
             walk_multistring(first, last, [&](const InputIt& string_first, const InputIt& string_last) {
-                FAIL_FAST_IF(arrayOffset >= arraySize);
-                const auto stringSize = string_last - string_first;
-                auto new_string = ::wil::make_cotaskmem_string_nothrow(&(*string_first), stringSize);
-                if (!new_string)
+                if (FAILED(hr))
                 {
-                    // oom will return an empty array
-                    cotaskmem_array.reset();
                     return;
                 }
-                cotaskmem_array[arrayOffset] = new_string.release();
-                ++arrayOffset;
+                FAIL_FAST_IF(arrayOffset >= arraySize);
+                auto value = ::wil::make_cotaskmem_string_nothrow(&(*string_first), string_last - string_first);
+                if (!value)
+                {
+                    hr = E_OUTOFMEMORY;
+                    return;
+                }
+                parsed[arrayOffset++] = value.release();
             });
+            RETURN_IF_FAILED(hr);
+            cotaskmem_array = wistd::move(parsed);
+            return S_OK;
         }
 #endif // #if defined(__WIL_OBJBASE_H_)
 
@@ -661,18 +662,11 @@ namespace reg
 
                 // SysStringLen doesn't count the null-terminator, but our buffer size does
                 const bool original_string_length_too_small = (original_string_length + 1) < byteSize / sizeof(WCHAR);
-                if (original_string_length_too_small)
-                {
-                    // pass a null BSTR value because SysAllocStringLen will copy the contents of the original BSTR,
-                    // but in this case it's not long enough to copy the new length to be allocated
-                    string = nullptr;
-                }
-
                 // convert bytes to length (number of WCHAR's)
                 DWORD length_to_alloc = byteSize / sizeof(WCHAR);
                 // SysAllocStringLen adds a null, so subtract a wchar_t from the input length
                 length_to_alloc = length_to_alloc > 0 ? length_to_alloc - 1 : length_to_alloc;
-                const BSTR new_bstr{::SysAllocStringLen(string, length_to_alloc)};
+                const BSTR new_bstr{::SysAllocStringLen(original_string_length_too_small ? nullptr : original_string, length_to_alloc)};
                 RETURN_IF_NULL_ALLOC(new_bstr);
 
                 // copy back the original BSTR if it was too small for SysAllocStringLen
@@ -686,7 +680,7 @@ namespace reg
                 // if not transferring ownership, the caller will still own the original BSTR
                 if (transferringOwnership)
                 {
-                    ::SysFreeString(string);
+                    ::SysFreeString(original_string);
                 }
 
                 string = new_bstr;
@@ -1001,6 +995,42 @@ namespace reg
             };
 
             template <>
+            constexpr DWORD get_value_type<::wil::unique_process_heap_string>() WI_NOEXCEPT
+            {
+                return get_value_flags_from_value_type(REG_SZ);
+            }
+            template <>
+            struct set_value_type_t<::wil::unique_process_heap_string>
+            {
+                static constexpr DWORD value = REG_SZ;
+            };
+
+#if defined(__WIL_OBJBASE_H_)
+            template <>
+            constexpr DWORD get_value_type<::wil::unique_cotaskmem_array_ptr<uint8_t>>() WI_NOEXCEPT
+            {
+                return get_value_flags_from_value_type(REG_BINARY);
+            }
+            template <>
+            struct set_value_type_t<::wil::unique_cotaskmem_array_ptr<uint8_t>>
+            {
+                static constexpr DWORD value = REG_BINARY;
+            };
+#endif
+#if (WIL_USE_STL && defined(WIL_ENABLE_EXCEPTIONS)) || defined(WIL_DOXYGEN)
+            template <>
+            constexpr DWORD get_value_type<::std::vector<uint8_t>>() WI_NOEXCEPT
+            {
+                return get_value_flags_from_value_type(REG_BINARY);
+            }
+            template <>
+            struct set_value_type_t<::std::vector<uint8_t>>
+            {
+                static constexpr DWORD value = REG_BINARY;
+            };
+#endif
+
+            template <>
             constexpr DWORD get_value_type<PCWSTR>() WI_NOEXCEPT
             {
                 return get_value_flags_from_value_type(REG_SZ);
@@ -1202,6 +1232,12 @@ namespace reg
                 _In_opt_ PCWSTR subkey, _In_opt_ PCWSTR value_name, const R& value, DWORD type = reg_value_type_info::set_value_type<R>()) const
             {
                 return set_value_with_type(subkey, value_name, value, type);
+            }
+
+            typename err_policy::result set_value(
+                _In_opt_ PCWSTR subkey, _In_opt_ PCWSTR value_name, const ::wil::unique_process_heap_string& value, DWORD type = REG_SZ) const
+            {
+                return set_value_with_type<PCWSTR>(subkey, value_name, value.get(), type);
             }
 
         private:
@@ -1569,6 +1605,7 @@ namespace reg
                     RETURN_HR(E_OUTOFMEMORY);
                 }
 
+                const auto capacity = string_length;
                 const auto error = ::RegEnumKeyExW(
                     m_hkey,                                                                                 // hKey
                     m_index,                                                                                // dwIndex
@@ -1604,6 +1641,8 @@ namespace reg
                 }
                 if (error == ERROR_MORE_DATA)
                 {
+                    // The output length can be undefined on failure.
+                    string_length = capacity;
                     // if our default wasn't big enough, resize to either half max or max length and try again
                     if (string_length < reg_iterator_details::iterator_max_keyname_length / 2)
                     {
@@ -1616,7 +1655,7 @@ namespace reg
                     else
                     {
                         // if we're already at max length, we can't grow anymore, so we'll just return the error
-                        break;
+                        RETURN_WIN32(error);
                     }
                     continue;
                 }
@@ -1704,6 +1743,7 @@ namespace reg
                     RETURN_HR(E_OUTOFMEMORY);
                 }
 
+                const auto capacity = string_length;
                 const auto error = ::RegEnumValueW(
                     m_hkey,                                                                                 // hKey
                     m_index,                                                                                // dwIndex
@@ -1739,10 +1779,12 @@ namespace reg
                 }
                 if (error == ERROR_MORE_DATA)
                 {
+                    // The output length can be undefined on failure.
+                    string_length = capacity;
                     if (string_length == ::wil::reg::reg_iterator_details::iterator_max_valuename_length + 1)
                     {
                         // this is the max size, so we can't grow anymore, so we'll just return the error
-                        break;
+                        RETURN_WIN32(error);
                     }
 
                     // resize and try again - growing exponentially up to the max
@@ -1769,17 +1811,17 @@ namespace reg
     {
     public:
         // defining iterator_traits allows STL <algorithm> functions to be used with this iterator class.
-        // Notice this is a forward_iterator
+        // References into the cached name expire on increment.
         // - does not support random-access (e.g. vector::iterator)
         // - does not support bidirectional access (e.g. list::iterator)
 #if WIL_USE_STL || defined(WIL_DOXYGEN)
-        using iterator_category = ::std::forward_iterator_tag;
+        using iterator_category = ::std::input_iterator_tag;
 #endif
         using value_type = T;
-        using difference_type = size_t;
+        using difference_type = ptrdiff_t;
         using distance_type = size_t;
-        using pointer = T*;
-        using reference = T&;
+        using pointer = const T*;
+        using reference = const T&;
 
         iterator_t() WI_NOEXCEPT = default;
         ~iterator_t() WI_NOEXCEPT = default;
@@ -1841,11 +1883,6 @@ namespace reg
             this->operator+=(1);
             return *this;
         }
-        const iterator_t& operator++() const
-        {
-            this->operator+=(1);
-            return *this;
-        }
 
         // increment by integer
         iterator_t& operator+=(size_t offset)
@@ -1863,8 +1900,12 @@ namespace reg
             return *this;
         }
 
-        // not supporting post-increment - which would require copy-construction
-        iterator_t operator++(int) = delete;
+        iterator_t operator++(int)
+        {
+            auto previous = *this;
+            ++*this;
+            return previous;
+        }
 
     private:
         // container based on the class template type
@@ -1964,11 +2005,6 @@ namespace reg
         }
 
         iterator_nothrow_t& operator++() WI_NOEXCEPT
-        {
-            move_next();
-            return *this;
-        }
-        const iterator_nothrow_t& operator++() const WI_NOEXCEPT
         {
             move_next();
             return *this;

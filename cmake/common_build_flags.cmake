@@ -43,7 +43,11 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         # We don't want legacy MSVC conformance
         -fno-delayed-template-parsing
         )
-    if (NOT $ENV{Platform} STREQUAL "arm64")
+    string(TOLOWER "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}" wil_target_arch)
+    if (NOT wil_target_arch)
+        string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" wil_target_arch)
+    endif()
+    if (CMAKE_SIZEOF_VOID_P EQUAL 8 AND wil_target_arch MATCHES "^(x64|amd64|x86_64)$")
         add_compile_options(
             # clang needs this to enable _InterlockedCompareExchange128
             -mcx16

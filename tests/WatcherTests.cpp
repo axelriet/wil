@@ -473,6 +473,7 @@ TEST_CASE("RegistryWatcherTests::VerifyCallbackFinishesBeforeFreed", "[registry]
     REQUIRE(notificationReceived.wait(5000));
 
     watcher.reset();
+    REQUIRE(deleteObserved == 1);
     deleteNotification.SetEvent();
     REQUIRE(notificationReceived.wait(5000));
     REQUIRE(deleteObserved == 1);

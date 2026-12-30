@@ -543,7 +543,7 @@ template <typename string_type, size_t stackBufferLength = 256>
 HRESULT ExpandEnvAndSearchPath(_In_ PCWSTR input, string_type& result) WI_NOEXCEPT
 {
     wil::unique_cotaskmem_string expandedName;
-    RETURN_IF_FAILED((wil::ExpandEnvironmentStringsW<string_type, stackBufferLength>(input, expandedName)));
+    RETURN_IF_FAILED((wil::ExpandEnvironmentStringsW<wil::unique_cotaskmem_string, stackBufferLength>(input, expandedName)));
 
     // ERROR_FILE_NOT_FOUND is an expected return value for SearchPathW
     const HRESULT searchResult = (wil::SearchPathW<string_type, stackBufferLength>(nullptr, expandedName.get(), nullptr, result));
@@ -1332,7 +1332,7 @@ inline std::basic_string<CharT> ArgvToCommandLine(RangeT&& range, ArgvToCommandL
             {
                 // More complex case... Only need to escape if followed by 0+ backslashes and then either a quote or
                 // the end of the string and we're adding quotes
-                nextPos = str.find_first_not_of(L'\\', pos);
+                nextPos = str.find_first_not_of('\\', pos);
 
                 // NOTE: This is an optimization taking advantage of the fact that doing a double append of 1+
                 // backslashes will be functionally equivalent to escaping each one. This copies all of the backslashes
@@ -1346,7 +1346,7 @@ inline std::basic_string<CharT> ArgvToCommandLine(RangeT&& range, ArgvToCommandL
                     continue;
                 }
 
-                if ((nextPos != str.npos) && (str[nextPos] != L'"'))
+                if ((nextPos != str.npos) && (str[nextPos] != '"'))
                 {
                     // Simplest case... don't need to escape when followed by a non-quote character
                     pos = nextPos;
@@ -1388,9 +1388,9 @@ inline std::basic_string<CharT> ArgvToCommandLine(RangeT&& range, ArgvToCommandL
 
     // NOTE: We optimize the force quotes case by including them in the prefix string. We're not appending a prefix
     // anymore, so we need to make sure we close off the string
-    if (forceQuotes)
+    if (forceQuotes && index != 0)
     {
-        result.push_back(L'\"');
+        result.push_back('\"');
     }
 
     return result;

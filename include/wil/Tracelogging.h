@@ -772,14 +772,19 @@ public:
     ActivityBase(ActivityBase&& other, bool shouldWatchErrors) WI_NOEXCEPT
         : m_activityData(wistd::move(other.m_activityData)),
           m_sharedActivityData(wistd::move(other.m_sharedActivityData)),
-          m_callbackHolder(this, nullptr, shouldWatchErrors)
+          m_callbackHolder(this, nullptr, false)
     {
         m_pActivityData = m_sharedActivityData ? m_sharedActivityData.get() : &m_activityData;
         m_callbackHolder.SetCallContext(m_pActivityData->GetCallContext());
         other.m_pActivityData = &other.m_activityData;
-        if (other.m_callbackHolder.IsWatching())
+        if (shouldWatchErrors)
         {
-            other.m_callbackHolder.StopWatching();
+            m_callbackHolder.TransferWatchingFrom(other.m_callbackHolder);
+            m_callbackHolder.SetWatching(true);
+        }
+        else
+        {
+            other.IgnoreCurrentThread();
         }
     }
 
@@ -797,15 +802,16 @@ public:
 
     ActivityBase& operator=(ActivityBase&& other) WI_NOEXCEPT
     {
-        m_activityData = wistd::move(other.m_activityData);
-        m_sharedActivityData = wistd::move(other.m_sharedActivityData);
-        m_pActivityData = m_sharedActivityData ? m_sharedActivityData.get() : &m_activityData;
-        m_callbackHolder.SetCallContext(m_pActivityData->GetCallContext());
-        m_callbackHolder.SetWatching(other.m_callbackHolder.IsWatching());
-        other.m_pActivityData = &other.m_activityData;
-        if (other.m_callbackHolder.IsWatching())
+        if (this != wistd::addressof(other))
         {
-            other.m_callbackHolder.StopWatching();
+            IgnoreCurrentThread();
+            Destroy();
+            m_activityData = wistd::move(other.m_activityData);
+            m_sharedActivityData = wistd::move(other.m_sharedActivityData);
+            m_pActivityData = m_sharedActivityData ? m_sharedActivityData.get() : &m_activityData;
+            m_callbackHolder.SetCallContext(m_pActivityData->GetCallContext());
+            m_callbackHolder.TransferWatchingFrom(other.m_callbackHolder);
+            other.m_pActivityData = &other.m_activityData;
         }
         return *this;
     }
@@ -1211,11 +1217,13 @@ private:
 
         ActivityData& operator=(ActivityData&& other) WI_NOEXCEPT
         {
-            BaseTy::operator=(wistd::move(other));
-            m_callContext = wistd::move(other.m_callContext);
-            m_result = other.m_result;
-            m_failure = wistd::move(other.m_failure);
-            m_stopCountExpected = other.m_stopCountExpected;
+            // The SDK only permits move assignment into a newly created activity.
+            // Destroy() has already stopped the destination, so construct it afresh.
+            if (this != wistd::addressof(other))
+            {
+                this->~ActivityData();
+                ::new (this) ActivityData(wistd::move(other));
+            }
             return *this;
         }
 
@@ -1446,7 +1454,6 @@ private:
         } \
         ActivityClassName& operator=(ActivityClassName&& other) WI_NOEXCEPT \
         { \
-            auto localActivity(wistd::move(*this)); \
             ActivityBase::operator=(wistd::move(other)); \
             return *this; \
         } \
@@ -1562,6 +1569,7 @@ public: \
         va_list argList; \
         va_start(argList, formatString); \
         GetCallContext()->SetMessage(formatString, argList); \
+        va_end(argList); \
     } \
     WI_NODISCARD static ActivityClassName Start(PCSTR contextName) WI_NOEXCEPT \
     { \
@@ -1571,6 +1579,12 @@ public: \
     { \
         va_list argList; \
         va_start(argList, formatString); \
+        auto activity = StartWithArgs(contextName, formatString, argList); \
+        va_end(argList); \
+        return activity; \
+    } \
+    WI_NODISCARD static ActivityClassName StartWithArgs(PCSTR contextName, PCSTR formatString, va_list argList) WI_NOEXCEPT \
+    { \
         return ActivityClassName(static_cast<void**>(__nullptr), contextName, formatString, argList); \
     }
 
@@ -2281,32 +2295,38 @@ public: \
     { \
         va_list argList; \
         va_start(argList, formatString); \
-        return wil::ActivityThreadWatcher(Instance(), contextName, formatString, argList); \
+        wil::ActivityThreadWatcher watcher(Instance(), contextName, formatString, argList); \
+        va_end(argList); \
+        return watcher; \
     } \
     __BEGIN_TRACELOGGING_ACTIVITY_CLASS(CallContext, wil::ActivityOptions::TelemetryOnFailure) \
     __IMPLEMENT_CALLCONTEXT_CLASS(CallContext); \
     __END_TRACELOGGING_ACTIVITY_CLASS(); \
     static CallContext Start(PCSTR contextName) WI_NOEXCEPT \
     { \
-        return CallContext(contextName, __nullptr, __nullptr); \
+        return CallContext::Start(contextName); \
     } \
     static CallContext Start(PCSTR contextName, _Printf_format_string_ PCSTR formatString, ...) WI_NOEXCEPT \
     { \
         va_list argList; \
         va_start(argList, formatString); \
-        return CallContext(contextName, formatString, argList); \
+        auto activity = CallContext::StartWithArgs(contextName, formatString, argList); \
+        va_end(argList); \
+        return activity; \
     } \
     static void TraceLoggingInfo(_Printf_format_string_ PCSTR formatString, ...) WI_NOEXCEPT \
     { \
         va_list argList; \
         va_start(argList, formatString); \
-        return Instance()->ReportTraceLoggingMessage(formatString, argList); \
+        Instance()->ReportTraceLoggingMessage(formatString, argList); \
+        va_end(argList); \
     } \
     static void TraceLoggingError(_Printf_format_string_ PCSTR formatString, ...) WI_NOEXCEPT \
     { \
         va_list argList; \
         va_start(argList, formatString); \
-        return Instance()->ReportTraceLoggingError(formatString, argList); \
+        Instance()->ReportTraceLoggingError(formatString, argList); \
+        va_end(argList); \
     } \
 \
 private: \
@@ -6204,13 +6224,22 @@ WIL_WARN_DEPRECATED_1612_PRAGMA("IMPLEMENT_TRACELOGGING_CLASS")
         { \
             return TraceLoggingType::Provider(); \
         } \
-        void Stop(HRESULT hr = S_OK) \
+        template <typename = void> \
+        void Stop() \
+        { \
+            Stop(S_OK); \
+        } \
+        void Stop(HRESULT hr) \
         { \
             if (IsStarted()) \
             { \
                 m_result = hr; \
                 TRACELOGGING_WRITE_ACTIVITY_STOP(ActivityClassName); \
             } \
+        } \
+        void StopWithResult(HRESULT hr) \
+        { \
+            Stop(hr); \
         } \
         template <typename... TArgs> \
         void StopWithResult(HRESULT hr, TArgs&&... args) \
@@ -6396,26 +6425,37 @@ namespace details
                 volatile long* counterReference = nullptr;
                 wistd::unique_ptr<ApiData> next;
 
+                ~ApiData()
+                {
+                    // Never recurse down a potentially very long list during shutdown.
+                    while (next)
+                    {
+                        auto node = wistd::move(next);
+                        next = wistd::move(node->next);
+                    }
+                }
+
                 ApiData(PCWSTR className_, PCWSTR apiName_, PCSTR specialization_, volatile long* counterReference_) :
                     className(className_), apiName(apiName_), specialization(specialization_), counterReference(counterReference_)
                 {
                 }
             };
 
-            // Inserts a new Api call counter into the list, keeping the list sorted by className
-            void Insert(PCWSTR className, PCWSTR apiName, _In_opt_ PCSTR specialization, volatile long* counterReference)
+            // Inserts a new Api call counter into the list, keeping the list sorted by namespace and className
+            bool Insert(PCWSTR className, PCWSTR apiName, _In_opt_ PCSTR specialization, volatile long* counterReference)
             {
                 wistd::unique_ptr<ApiData> newApiData(new (std::nothrow) ApiData(className, apiName, specialization, counterReference));
                 if (newApiData)
                 {
                     auto lock = m_lock.lock_exclusive();
 
-                    // Insert the new ApiData, keeping the list sorted by className.
+                    // Insert the new ApiData, keeping the list sorted by namespace and className.
                     wistd::unique_ptr<ApiData>* currentNode = &m_root;
                     while (*currentNode)
                     {
                         wistd::unique_ptr<ApiData>& node = *currentNode;
-                        if (wcscmp(className, node->className) <= 0)
+                        const int order = CompareNameSpace(className, node->className);
+                        if (order < 0 || (order == 0 && wcscmp(className, node->className) <= 0))
                         {
                             break;
                         }
@@ -6423,7 +6463,9 @@ namespace details
                     }
                     newApiData->next.reset(currentNode->release());
                     currentNode->reset(newApiData.release());
+                    return true;
                 }
+                return false;
             }
 
             // For each distinct namespace, calls the provided flushCallback function.
@@ -6431,7 +6473,6 @@ namespace details
             void Flush(wistd::function<void(PCWSTR, PCWSTR, PCSTR, UINT32*, UINT16)> flushCallback)
             {
                 wistd::unique_ptr<ApiData> root;
-                if (m_root)
                 {
                     auto lock = m_lock.lock_exclusive();
                     root.swap(m_root);
@@ -6440,35 +6481,54 @@ namespace details
                 while (root)
                 {
                     // First find the number of characters we need to allocate for each string, and the number of items in the counter array to allocate
-                    size_t totalApiListLength = 1;         // Init to 1 to account for null terminator
-                    size_t totalSpecializationsLength = 1; // Init to 1 to account for null terminator
+                    // Keep each event within the ETW payload limit and the UINT16 count field.
+                    // Include space for both terminators and a delimiter per item.
+                    constexpr size_t maxBytes = 60 * 1024;
+                    const size_t nameSpaceLength = GetNameSpaceLength(root->className) + 1;
+                    size_t totalApiListLength = 1;
+                    size_t totalSpecializationsLength = 1;
                     UINT16 numCounts = 0;
-
-                    ProcessSingleNamespace(&root, [&](wistd::unique_ptr<ApiData>& node) {
-                        // Get the length needed for the class string
-                        const wchar_t* strAfterNamespace = GetClassStringPointer(node->className);
-                        size_t classStrLen = wcslen(strAfterNamespace ? strAfterNamespace : node->className);
-
-                        totalApiListLength += (classStrLen + wcslen(node->apiName) + 1); // We add 1 to account for the comma delimiter
-                        if (node->specialization)
+                    for (auto node = root.get(); node && CompareNameSpace(root->className, node->className) == 0; node = node->next.get())
+                    {
+                        const auto suffix = GetClassStringPointer(node->className);
+                        const size_t classLength = suffix ? wcslen(suffix) : 0;
+                        const size_t apiLength = wcslen(node->apiName);
+                        const size_t specialLength = node->specialization ? strlen(node->specialization) : 1;
+                        if (nameSpaceLength > maxBytes || classLength > maxBytes || apiLength > maxBytes || specialLength > maxBytes)
                         {
-                            totalSpecializationsLength += strlen(node->specialization) + 1; // We add 1 to account for the comma delimiter
+                            break;
                         }
-                        else
+                        const auto apiChars = totalApiListLength + classLength + apiLength + 1;
+                        const auto specialChars = totalSpecializationsLength + specialLength + 1;
+                        if ((nameSpaceLength + apiChars) * sizeof(wchar_t) + specialChars + (numCounts + 1) * sizeof(UINT32) > maxBytes)
                         {
-                            totalSpecializationsLength += 2; // '-' plus comma delimiter
+                            break;
                         }
-                        numCounts++;
-                    });
+                        totalApiListLength = apiChars;
+                        totalSpecializationsLength = specialChars;
+                        ++numCounts;
+                    }
+                    if (!numCounts)
+                    {
+                        // A single oversized event cannot be represented.
+                        ::InterlockedExchange(root->counterReference, 0);
+                        auto node = wistd::move(root);
+                        root = wistd::move(node->next);
+                        continue;
+                    }
 
-                    // Fill arrays with the API data, and then pass it to the callback function
                     wistd::unique_ptr<wchar_t[]> apiList(new (std::nothrow) wchar_t[totalApiListLength]);
                     wistd::unique_ptr<char[]> specializationList(new (std::nothrow) char[totalSpecializationsLength]);
                     wistd::unique_ptr<UINT32[]> countArray(new (std::nothrow) UINT32[numCounts]);
-                    size_t nameSpaceLength = GetNameSpaceLength(root->className) + 1;
                     wistd::unique_ptr<wchar_t[]> nameSpace(new (std::nothrow) wchar_t[nameSpaceLength]);
                     if (!apiList || !specializationList || !countArray || !nameSpace)
                     {
+                        while (root)
+                        {
+                            ::InterlockedExchange(root->counterReference, 0);
+                            auto node = wistd::move(root);
+                            root = wistd::move(node->next);
+                        }
                         return;
                     }
 
@@ -6477,89 +6537,46 @@ namespace details
                     ZeroMemory(countArray.get(), numCounts * sizeof(UINT32));
                     ZeroMemory(nameSpace.get(), nameSpaceLength * sizeof(wchar_t));
 
-                    StringCchCopyNW(nameSpace.get(), STRSAFE_MAX_CCH, root->className, nameSpaceLength - 1);
+                    StringCchCopyNW(nameSpace.get(), nameSpaceLength, root->className, nameSpaceLength - 1);
 
-                    int countArrayIndex = 0;
-
-                    wistd::unique_ptr<ApiData>* lastNamespaceNode = ProcessSingleNamespace(&root, [&](wistd::unique_ptr<ApiData>& node) {
-                        countArray[countArrayIndex] = static_cast<UINT32>(::InterlockedExchangeNoFence(node->counterReference, 0));
-
-                        // Prepend the portion of the apiName group string that's after the '.'. So for example, if the
-                        // className is "Windows.System.Launcher", then we prepend "Launcher." to the apiName string.
-                        const wchar_t* strAfterNamespace = GetClassStringPointer(node->className);
-                        if (strAfterNamespace)
+                    auto api = apiList.get();
+                    auto special = specializationList.get();
+                    for (UINT16 index = 0; index < numCounts; ++index)
+                    {
+                        auto node = wistd::move(root);
+                        root = wistd::move(node->next);
+                        countArray[index] = static_cast<UINT32>(::InterlockedExchangeNoFence(node->counterReference, 0));
+                        if (index)
                         {
-                            FAIL_FAST_IF_FAILED(StringCchCatW(apiList.get(), totalApiListLength, strAfterNamespace + 1));
-                            FAIL_FAST_IF_FAILED(StringCchCatW(apiList.get(), totalApiListLength, L"."));
+                            *api++ = L',';
+                            *special++ = ',';
                         }
-
-                        FAIL_FAST_IF_FAILED(StringCchCatW(apiList.get(), totalApiListLength, node->apiName));
-                        if (node->specialization)
+                        if (auto suffix = GetClassStringPointer(node->className))
                         {
-                            FAIL_FAST_IF(
-                                strncat_s(specializationList.get(), totalSpecializationsLength, node->specialization, strlen(node->specialization)) !=
-                                0);
+                            const auto length = wcslen(suffix + 1);
+                            wmemcpy(api, suffix + 1, length);
+                            api += length;
+                            *api++ = L'.';
                         }
-                        else
-                        {
-                            FAIL_FAST_IF(strncat_s(specializationList.get(), totalSpecializationsLength, "-", 1) != 0);
-                        }
-
-                        if (countArrayIndex != (numCounts - 1))
-                        {
-                            FAIL_FAST_IF_FAILED(StringCchCatW(apiList.get(), totalApiListLength, L","));
-                            FAIL_FAST_IF(strncat_s(specializationList.get(), totalSpecializationsLength, ",", 1) != 0);
-                        }
-
-                        countArrayIndex++;
-                    });
-
-                    // Call the callback function with the data we've collected for this namespace
+                        const auto length = wcslen(node->apiName);
+                        wmemcpy(api, node->apiName, length);
+                        api += length;
+                        const auto value = node->specialization ? node->specialization : "-";
+                        const auto bytes = strlen(value);
+                        memcpy(special, value, bytes);
+                        special += bytes;
+                    }
                     flushCallback(nameSpace.get(), apiList.get(), specializationList.get(), countArray.get(), numCounts);
-
-                    if (*lastNamespaceNode)
-                    {
-                        // Delete everything from the current root to the lastNamespaceNode
-                        // (inclusive), considering the possibility that they are the same. Continue
-                        // processing from the node following lastNamespaceNode, if any. root will
-                        // be made to point to that.
-                        auto newRoot = wistd::move((*lastNamespaceNode)->next);
-                        const auto toDelete = wistd::move(root);
-                        root = wistd::move(newRoot);
-                    }
-                    else
-                    {
-                        root.reset();
-                    }
                 }
             }
 
         private:
-            static wistd::unique_ptr<ApiData>* ProcessSingleNamespace(
-                wistd::unique_ptr<ApiData>* root, wistd::function<void(wistd::unique_ptr<ApiData>&)> workerCallback)
+            static int CompareNameSpace(PCWSTR left, PCWSTR right)
             {
-                wistd::unique_ptr<ApiData>* currentNode = root;
-                while (*currentNode)
-                {
-                    wistd::unique_ptr<ApiData>& node = *currentNode;
-
-                    workerCallback(node);
-
-                    // Check if our next node would be a new namespace; if so, then break out
-                    if (node->next && !IsSameNameSpace(node->className, node->next->className))
-                    {
-                        break;
-                    }
-
-                    currentNode = &(node->next);
-                }
-
-                return currentNode;
-            }
-
-            static bool IsSameNameSpace(PCWSTR namespaceClass1, PCWSTR namespaceClass2)
-            {
-                return (wcsncmp(namespaceClass1, namespaceClass2, GetNameSpaceLength(namespaceClass2) + 1) == 0);
+                const auto lhs = GetNameSpaceLength(left);
+                const auto rhs = GetNameSpaceLength(right);
+                const int order = wcsncmp(left, right, (wistd::min)(lhs, rhs));
+                return order ? order : (lhs < rhs ? -1 : lhs > rhs ? 1 : 0);
             }
 
             static size_t GetNameSpaceLength(PCWSTR nameSpaceClass)
@@ -6572,7 +6589,7 @@ namespace details
             {
                 // Note: Usage of wcsrchr can cause build errors in some components, so we implement a way of getting the pointer
                 // to the 'class' portion of the string ourselves.
-                int retIndex = 0;
+                size_t retIndex = 0;
                 while (nameSpaceClass[retIndex] != '\0')
                 {
                     retIndex++;
@@ -6597,18 +6614,44 @@ namespace details
         // This function only needs to be called once for each API, although it doesn't hurt if it gets called more than once.
         //
         // The apiName, className, and specialization parameters should be compile time constants. specialization can be null.
-        DEFINE_EVENT_METHOD(InitApiData)
-        (PCWSTR className, PCWSTR apiName, _In_opt_ PCSTR specialization, volatile long* counterReference)
+        static void InitApiData(PCWSTR className, PCWSTR apiName, _In_opt_ PCSTR specialization, volatile long* counterReference) WI_NOEXCEPT
         {
-            // TODO: Validate that apiName and className are a compile-time constants; validate that specialization is
-            // either compile-time constant or nullptr; validate that counterReference points to static variable.
-            // Can do this by making sure address is <= (GetModuleHandle() + DLL size).
-            m_apiDataList.Insert(className, apiName, specialization, counterReference);
+            if (!IsEnabled() || !Instance()->m_apiDataList.Insert(className, apiName, specialization, counterReference))
+            {
+                // A later call can retry registration after enablement or allocation failure.
+                ::InterlockedExchange(counterReference, 0);
+            }
+        }
+
+        static bool IncrementCounter(volatile long* counter) WI_NOEXCEPT
+        {
+            long count = ::InterlockedCompareExchangeNoFence(counter, 0, 0);
+            while (count < LONG_MAX)
+            {
+                const long previous = ::InterlockedCompareExchangeNoFence(counter, count + 1, count);
+                if (previous == count)
+                {
+                    return count == 0;
+                }
+                count = previous;
+            }
+            return false;
         }
 
         // Fires a telemetry event that contains the method call apiName that has been logged by the component,
         // since the last FireEvent() call, or since the component was loaded.
         DEFINE_EVENT_METHOD(FireEvent)()
+        {
+            FlushData();
+            auto lock = m_timerLock.lock_exclusive();
+            if (m_fireEventDelay < c_fireEventDelayLimit)
+            {
+                m_fireEventDelay = (wistd::min)(m_fireEventDelay * 2, c_fireEventDelayLimit);
+            }
+            ScheduleFireEventCallback();
+        }
+
+        void FlushData()
         {
             m_apiDataList.Flush([](PCWSTR nameSpace, PCWSTR apiList, PCSTR specializationList, UINT32* countArray, UINT16 numCounters) {
                 if (::wil::details::IsDebuggerPresent())
@@ -6638,24 +6681,13 @@ namespace details
 
                 __TRACELOGGING_TEST_HOOK_VERIFY_API_TELEMETRY(nameSpace, apiList, specializationList, countArray, numCounters);
             });
-
-            if (m_fireEventDelay < c_fireEventDelayLimit)
-            {
-                // Double the exponential backoff timer, until it reaches the maximum
-                m_fireEventDelay *= 2;
-                if (m_fireEventDelay > c_fireEventDelayLimit)
-                {
-                    m_fireEventDelay = c_fireEventDelayLimit;
-                }
-            }
-
-            ScheduleFireEventCallback();
         }
 
         // Used to declare that the component will handle calling FireEvent() in its own suspend handler.
         // This optimizes the frequency at which the event will be fired.
         DEFINE_EVENT_METHOD(UsingOwnSuspendHandler)()
         {
+            auto lock = m_timerLock.lock_exclusive();
             m_fireEventDelay = c_fireEventDelayLimit;
             ScheduleFireEventCallback();
         }
@@ -6665,63 +6697,93 @@ namespace details
         {
 #ifdef WIL_API_TELEMETRY_SUSPEND_HANDLER
             m_fireEventDelay = c_fireEventDelayLimit;
-
-            PPSM_APPSTATE_REGISTRATION psmReg;
+#else
+            m_fireEventDelay = __TRACELOGGING_TEST_HOOK_API_TELEMETRY_EVENT_DELAY_MS;
+#endif
+            m_fireEventThreadPoolTimer.reset(::CreateThreadpoolTimer(&FireEventCallback, this, nullptr));
+            ScheduleFireEventCallback();
+#ifdef WIL_API_TELEMETRY_SUSPEND_HANDLER
             BOOLEAN quiesced;
             PsmRegisterAppStateChangeNotification(
-                [](BOOLEAN quiesced, PVOID, HANDLE) {
-                    if (quiesced)
+                [](BOOLEAN suspended, PVOID context, HANDLE) {
+                    auto logger = static_cast<ApiTelemetryLogger*>(context);
+                    if (suspended && logger->IsEnabled_(0, 0))
                     {
-                        FireEvent();
+                        logger->FireEvent_();
                     }
                 },
                 StateChangeCategoryApplication,
                 0,
-                nullptr,
+                this,
                 &quiesced,
-                &psmReg);
-#else
-            m_fireEventDelay = __TRACELOGGING_TEST_HOOK_API_TELEMETRY_EVENT_DELAY_MS;
+                &m_psmReg);
 #endif
-            m_fireEventThreadPoolTimer.reset(::CreateThreadpoolTimer(&FireEventCallback, nullptr, nullptr));
-            ScheduleFireEventCallback();
         }
 
-        static void __stdcall FireEventCallback(PTP_CALLBACK_INSTANCE, PVOID, PTP_TIMER)
+        static void __stdcall FireEventCallback(PTP_CALLBACK_INSTANCE, PVOID context, PTP_TIMER)
         {
-            FireEvent();
+            auto logger = static_cast<ApiTelemetryLogger*>(context);
+            if (logger->IsEnabled_(0, 0))
+            {
+                logger->FireEvent_();
+            }
+            else
+            {
+                // A one-shot timer must survive periods with no ETW listener.
+                auto lock = logger->m_timerLock.lock_exclusive();
+                logger->ScheduleFireEventCallback();
+            }
         }
 
         ~ApiTelemetryLogger() WI_NOEXCEPT override
         {
-            FireEvent();
-
-            // release handle to thread pool timer instead of its destructor being call, if process is being terminated and dll is
-            // not being unloaded dynamically destruction of threadpool timer is considered invalid during process termination
             if (ProcessShutdownInProgress())
             {
+                // The thread pool has shut down and other threads may have held locks.
                 m_fireEventThreadPoolTimer.release();
+                return;
+            }
+            {
+                auto lock = m_timerLock.lock_exclusive();
+                m_stopping = true;
+            }
+            // Do not wait for callbacks under a lock they acquire.
+#ifdef WIL_API_TELEMETRY_SUSPEND_HANDLER
+            if (m_psmReg)
+            {
+                PsmUnregisterAppStateChangeNotification(m_psmReg);
+            }
+#endif
+            m_fireEventThreadPoolTimer.reset();
+            if (IsEnabled_(0, 0))
+            {
+                FlushData();
             }
         }
 
+        // Called during initialization or with m_timerLock held.
         void ScheduleFireEventCallback()
         {
-            // do not schedule thread pool timer callback, if process is being terminated and dll is not being unloaded dynamically
-            if (m_fireEventThreadPoolTimer && !ProcessShutdownInProgress())
+            if (!m_stopping && m_fireEventThreadPoolTimer && !ProcessShutdownInProgress())
             {
-                // Note this will override any pending scheduled callback
-                FILETIME dueTime{};
-                *reinterpret_cast<PLONGLONG>(&dueTime) = -static_cast<LONGLONG>(m_fireEventDelay) * 10000;
+                LARGE_INTEGER interval{};
+                interval.QuadPart = -static_cast<LONGLONG>(m_fireEventDelay) * 10000;
+                FILETIME dueTime{interval.LowPart, static_cast<DWORD>(interval.HighPart)};
                 SetThreadpoolTimer(m_fireEventThreadPoolTimer.get(), &dueTime, 0, 0);
             }
         }
 
+#ifdef WIL_API_TELEMETRY_SUSPEND_HANDLER
+        PPSM_APPSTATE_REGISTRATION m_psmReg{};
+#endif
+        wil::srwlock m_timerLock;
+        bool m_stopping = false;
         ApiDataList m_apiDataList;
         wil::unique_threadpool_timer m_fireEventThreadPoolTimer;
 
         // The timer used to determine when to fire the next telemetry event (when it's fired based on a timer).
         UINT m_fireEventDelay{};
-        DWORD const c_fireEventDelayLimit = 20 * 60 * 1000; // 20 minutes
+        UINT const c_fireEventDelayLimit = 20 * 60 * 1000; // 20 minutes
     };
 } // namespace details
 /// @endcond
@@ -6744,11 +6806,14 @@ namespace details
 // frequent telemetry upload early in process execution.
 //
 // Alternatively, a component can call wil::details:ApiTelemetryLogger::FireEvent() from it's own suspend handler.
-// If this is done, then in DLLMain it should also call wil::details::ApiTelemetryLogger::UsingOwnSuspendHandler().
+// If this is done, during normal initialization also call wil::details::ApiTelemetryLogger::UsingOwnSuspendHandler().
 //
 // Note: In your DLLMain method, please also add following code snippet
 //
-//      wil::details::g_processShutdownInProgress = (lpReserved == nullptr);
+//      if (fdwReason == DLL_PROCESS_DETACH)
+//      {
+//          wil::details::g_processShutdownInProgress = (lpReserved != nullptr);
+//      }
 //
 // Adding this code snippet ensures that during process termination, thread pool timer
 // destructor or SetThreadPoolTimer methods are not called, because they are invalid to call
@@ -6761,7 +6826,7 @@ namespace details
     do \
     { \
         static volatile long __wil_apiCallCounter = 0; \
-        if (1 == ::InterlockedIncrementNoFence(&__wil_apiCallCounter)) \
+        if (::wil::details::ApiTelemetryLogger::IncrementCounter(&__wil_apiCallCounter)) \
         { \
             ::wil::details::ApiTelemetryLogger::InitApiData(className, apiName, specialization, &__wil_apiCallCounter); \
         } \

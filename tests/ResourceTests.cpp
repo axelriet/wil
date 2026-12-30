@@ -958,3 +958,44 @@ TEST_CASE("write_lock_required", "[resource]")
     std::shared_mutex sharedMutex;
     write_lock_function(std::unique_lock<std::shared_mutex>(sharedMutex));
 }
+
+TEST_CASE("ResourceTests::StringCapacityAndOverflow", "[resource]")
+{
+    REQUIRE_FALSE(wil::make_cotaskmem_string_nothrow(nullptr, static_cast<size_t>(-2)));
+#if defined(__WIL_WINBASE_DESKTOP) && !defined(WIL_NO_ANSI_STRINGS)
+    auto text = wil::make_unique_ansistring_nothrow<wil::unique_hglobal_ansistring>("abc", 64);
+    REQUIRE(text);
+    REQUIRE(strcmp(text.get(), "abc") == 0);
+    REQUIRE(text.get()[64] == 0);
+#endif
+}
+
+#if defined(__WIL_OLE2_H_)
+TEST_CASE("ResourceTests::GlobalLockOwnership", "[resource]")
+{
+    wil::unique_hglobal memory(GlobalAlloc(GMEM_MOVEABLE, 64));
+    REQUIRE(memory);
+    wil::unique_hglobal_locked first(memory.get());
+    REQUIRE(first);
+    auto ptr = first.get();
+    auto second = wistd::move(first);
+    REQUIRE(first.get() == nullptr);
+    REQUIRE(second.get() == ptr);
+    first.swap(second);
+    REQUIRE(second.get() == nullptr);
+    REQUIRE(first.get() == ptr);
+    first.reset();
+    REQUIRE(first.get() == nullptr);
+    REQUIRE((GlobalFlags(memory.get()) & GMEM_LOCKCOUNT) == 0);
+}
+#endif
+
+TEST_CASE("ResourceTests::IntegralTimeout", "[resource]")
+{
+    wil::unique_event_nothrow first, second;
+    REQUIRE_SUCCEEDED(first.create());
+    REQUIRE_SUCCEEDED(second.create());
+    REQUIRE(wil::wait_all_nothrow(0, first, second).timed_out());
+    const unsigned timeout = 0;
+    REQUIRE(wil::wait_any_nothrow(timeout, first, second).timed_out());
+}

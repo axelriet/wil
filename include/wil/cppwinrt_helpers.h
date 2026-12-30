@@ -14,6 +14,8 @@
 #ifndef __WIL_CPPWINRT_HELPERS_DEFINED
 #define __WIL_CPPWINRT_HELPERS_DEFINED
 
+#include <atomic>
+
 /// @cond
 namespace wil::details
 {
@@ -320,6 +322,10 @@ namespace details
         uint32_t fill(winrt::array_view<value_type> block)
         {
             uint32_t const fetched = m_collection.GetMany(m_start, block);
+            if (fetched > UINT32_MAX - m_start)
+            {
+                throw winrt::hresult_changed_state();
+            }
             m_start += fetched;
             return fetched;
         }
@@ -346,7 +352,7 @@ namespace details
 
         batched_iterator() = default; // default-constructed is the end sentinel (m_size == 0)
 
-        explicit batched_iterator(Source source) : m_source(std::move(source))
+        explicit batched_iterator(Source source) : m_source(std::move(source)), m_sequence(s_nextSequence.fetch_add(1, std::memory_order_relaxed))
         {
             fill();
         }
@@ -363,6 +369,7 @@ namespace details
 
         batched_iterator& operator++()
         {
+            ++m_position;
             if (++m_index == m_size)
             {
                 // A full block might have more behind it; a short block was the last one.
@@ -379,9 +386,20 @@ namespace details
             return *this;
         }
 
+        batched_iterator operator++(int)
+        {
+            auto previous = *this;
+            ++*this;
+            return previous;
+        }
+
         bool operator==(batched_iterator const& other) const noexcept
         {
-            return (m_size == 0) && (other.m_size == 0);
+            if (!m_size || !other.m_size)
+            {
+                return m_size == other.m_size;
+            }
+            return m_sequence == other.m_sequence && m_position == other.m_position;
         }
 
         bool operator!=(batched_iterator const& other) const noexcept
@@ -393,13 +411,22 @@ namespace details
         void fill()
         {
             m_index = 0;
-            m_size = m_source.fill(m_buffer);
+            const auto fetched = m_source.fill(m_buffer);
+            if (fetched > buffer_capacity)
+            {
+                throw winrt::hresult_changed_state();
+            }
+            m_size = fetched;
         }
 
         Source m_source{};
         std::array<value_type, buffer_capacity> m_buffer{};
         uint32_t m_size{0};
         uint32_t m_index{0};
+        // Copies share the identity of this single-pass traversal.
+        inline static std::atomic<uint64_t> s_nextSequence{1};
+        uint64_t m_sequence{};
+        uint64_t m_position{};
     };
 
     template <typename Source>
@@ -450,6 +477,10 @@ auto to_vector(TSrc const& src)
         std::vector<T> result;
         if (auto expected = src.Size())
         {
+            if (expected == UINT32_MAX)
+            {
+                throw winrt::hresult_out_of_bounds();
+            }
             result.resize(expected + 1, details::empty<T>());
             auto actual = src.GetMany(0, result);
             if (actual > expected)
@@ -468,8 +499,16 @@ auto to_vector(TSrc const& src)
         while (true)
         {
             auto const lastSize = result.size();
+            if (result.max_size() - lastSize < chunkSize)
+            {
+                throw winrt::hresult_out_of_bounds();
+            }
             result.resize(lastSize + chunkSize, details::empty<T>());
             auto fetched = src.GetMany({result.data() + lastSize, result.data() + lastSize + chunkSize});
+            if (fetched > chunkSize)
+            {
+                throw winrt::hresult_changed_state();
+            }
             if (fetched < chunkSize)
             {
                 result.resize(lastSize + fetched, details::empty<T>());
@@ -539,14 +578,14 @@ namespace details
     {
         ready_async_base() = default;
 
-        explicit ready_async_base(winrt::hresult error) noexcept : m_error(error)
+        explicit ready_async_base(winrt::hresult error) noexcept : m_error(error < 0 ? error : winrt::hresult{E_INVALIDARG})
         {
         }
 
         void Completed(CompletedHandler const& handler)
         {
             // Match the coroutine promise contract: Completed may be assigned at most once.
-            if (std::exchange(m_completed_assigned, true))
+            if (m_completed_assigned.exchange(true))
             {
                 throw winrt::hresult_illegal_delegate_assignment();
             }
@@ -589,7 +628,7 @@ namespace details
         winrt::hresult m_error{};
 
     private:
-        bool m_completed_assigned{false};
+        std::atomic<bool> m_completed_assigned{false};
     };
 
     // Result storage initializer for the error path, which never reads the value (GetResults throws

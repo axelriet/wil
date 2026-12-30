@@ -46,7 +46,7 @@ if (${WIL_BUILD_TESTS})
 endif()
 
 # Gather headers into an interface library.
-file(GLOB_RECURSE HEADER_FILES "${PROJECT_SOURCE_DIR}/include/${PROJECT_NAME}/*.h")
+file(GLOB_RECURSE HEADER_FILES "${PROJECT_SOURCE_DIR}/include/wil/*.h")
 add_library(${PROJECT_NAME} INTERFACE)
 add_library(${PROJECT_NAME}::${PROJECT_NAME} ALIAS ${PROJECT_NAME})
 

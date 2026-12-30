@@ -29,10 +29,9 @@
 #endif
 /// @endcond
 
-#if defined(WIL_ENABLE_EXCEPTIONS)
-
 namespace wil
 {
+#if defined(WIL_ENABLE_EXCEPTIONS)
 /** Secure allocator for STL containers.
 The `wil::secure_allocator` allocator calls `SecureZeroMemory` before deallocating
 memory. This provides a mechanism for secure STL containers such as `wil::secure_vector`,
@@ -90,6 +89,10 @@ namespace details
         HRESULT make(_In_reads_opt_(length) PCWSTR source, size_t length) WI_NOEXCEPT
         try
         {
+            if (source)
+            {
+                length = length == static_cast<size_t>(-1) ? wcslen(source) : wcsnlen(source, length);
+            }
             m_value = source ? std::wstring(source, length) : std::wstring(length, L'\0');
             return S_OK;
         }
@@ -124,6 +127,7 @@ namespace details
     };
 } // namespace details
 /// @endcond
+#endif // WIL_ENABLE_EXCEPTIONS
 
 // str_raw_ptr is an overloaded function that retrieves a const pointer to the first character in a string's buffer.
 // This is the overload for std::wstring.  Other overloads available in resource.h.
@@ -282,7 +286,8 @@ public:
     {
     }
 
-    constexpr basic_zstring_view(const std::basic_string<TChar>& str) noexcept : BaseType(&str[0], str.size())
+    template <typename Traits, typename Allocator>
+    constexpr basic_zstring_view(const std::basic_string<TChar, Traits, Allocator>& str) noexcept : BaseType(str.c_str(), str.size())
     {
     }
 
@@ -293,6 +298,7 @@ public:
             !details::is_basic_zstring_view<std::decay_t<TSrc>>::value>* = nullptr>
     constexpr basic_zstring_view(TSrc const& src) noexcept : BaseType(view_from_pointer(src.c_str(), src.size()))
     {
+        validate_null_termination();
     }
 
     template <
@@ -409,21 +415,17 @@ private:
     static constexpr BaseType view_from_pointer(const TChar* value) noexcept
     {
         validate_pointer(value);
-        if constexpr (ZStringViewTraits::empty_strings_are_non_null)
-        {
-            // Use a zero-length view when the test hook suppresses fail-fast for null input.
-            return BaseType(value, value == nullptr ? 0 : BaseType::traits_type::length(value));
-        }
-        else
-        {
-            return BaseType(value);
-        }
+        return value ? BaseType(value) : default_view();
     }
 
     static constexpr BaseType view_from_pointer(const TChar* value, size_type length) noexcept
     {
         validate_pointer(value);
-        return BaseType(value, length);
+        if (!value && length != 0)
+        {
+            WI_STL_FAIL_FAST_IF(!value && length != 0);
+        }
+        return value ? BaseType(value, length) : default_view();
     }
 
     static constexpr void validate_pointer(const TChar* value) noexcept
@@ -438,18 +440,9 @@ private:
     {
         const auto ptr = this->data();
         const auto len = this->size();
-        if constexpr (ZStringViewTraits::empty_strings_are_non_null)
+        if (ptr && ptr[len] != 0)
         {
-            // Avoid dereferencing a null pointer when the test hook suppresses fail-fast.
-            WI_STL_FAIL_FAST_IF((ptr != nullptr) && (ptr[len] != 0));
-        }
-        else
-        {
-            // Preserve nullable preconditions; the guard also keeps valid construction constexpr.
-            if (ptr[len] != 0)
-            {
-                WI_STL_FAIL_FAST_IF(ptr[len] != 0);
-            }
+            WI_STL_FAIL_FAST_IF(ptr[len] != 0);
         }
     }
 
@@ -515,7 +508,8 @@ inline namespace literals
     /**
         A statically-allocated, BSTR-shaped literal: a length-prefixed wide string whose data pointer is a valid
         BSTR (usable with SysStringLen, SysStringByteLen, wcslen). No heap allocation; size is the literal's exact
-        length. Lifetime is tied to the literal object itself.
+        length. This is a borrowed, read-only input for APIs whose BSTR parameter lacks const qualification.
+        Never modify, free, reallocate, or transfer ownership of this pointer. Use make_bstr for those APIs.
 
         Example:
             void Use(BSTR);
@@ -529,6 +523,7 @@ inline namespace literals
         static_assert(offsetof(decltype(storage), sizeBytes) == 0);
         static_assert(offsetof(decltype(storage), string) == sizeof(uint32_t));
         static_assert(offsetof(decltype(storage), string.value) == sizeof(uint32_t));
+        static_assert(Lit.size - 1 <= 0xffffffffUL / sizeof(wchar_t));
         return const_cast<wchar_t*>(storage.string.value);
     }
 
@@ -580,7 +575,8 @@ struct overloaded final : T...
 
     // This allows one to use the () syntax to construct the visitor, instead of {}. Both are
     // equivalent, and the choice ultimately boils down to preference of style.
-    template <typename... Fs>
+    template <typename... Fs, std::enable_if_t<sizeof...(Fs) == sizeof...(T) &&
+        !(sizeof...(Fs) == 1 && (std::is_same_v<std::decay_t<Fs>, overloaded> && ...)), int> = 0>
     constexpr explicit overloaded(Fs&&... fs) : T{std::forward<Fs>(fs)}...
     {
     }
@@ -606,7 +602,5 @@ struct std::formatter<wil::basic_zstring_view<TChar, Traits>, TChar>
 };
 #endif
 #endif
-
-#endif // WIL_ENABLE_EXCEPTIONS
 
 #endif // __WIL_STL_INCLUDED

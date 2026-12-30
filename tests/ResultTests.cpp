@@ -1,6 +1,8 @@
 #include "pch.h"
 
 #include <cwchar>
+#include <thread>
+#include <wil/win32_result_macros.h>
 
 #include <wil/com.h>
 #include <wil/result.h>
@@ -821,10 +823,11 @@ TEST_CASE("ResultTests::FailureLogFilePrefix", "[result]")
     failure.pszModule = "formatter_module";
     failure.returnAddress = &failure;
     failure.cFailureCount = 7;
+    failure.threadId = 0x1234;
     wchar_t message[1024]{};
     wchar_t expected[256]{};
     REQUIRE_SUCCEEDED(StringCchPrintfW(expected, ARRAYSIZE(expected),
-                                      L"formatter.cpp(42): [formatter_module!%p] ReturnHr(7) tid(", failure.returnAddress));
+                                      L"formatter.cpp(42): [formatter_module!%p] ReturnHr(7) tid(1234)", failure.returnAddress));
     REQUIRE(wil::GetFailureLogString(message, ARRAYSIZE(message), failure) == S_OK);
     REQUIRE(std::wcsncmp(message, expected, std::wcslen(expected)) == 0);
 }
@@ -848,4 +851,42 @@ TEST_CASE("ResultTests::FailureLogCustomMessage", "[result]")
     REQUIRE(failure.hr == E_ACCESSDENIED);
     REQUIRE(failure.uLineNumber == 42);
     REQUIRE(failure.returnAddress == &failure);
+}
+
+TEST_CASE("ResultTests::StorageAndMoves", "[result]")
+{
+    wil::details::shared_buffer buffer;
+    REQUIRE_FALSE(buffer.create(static_cast<size_t>(-1)));
+    REQUIRE(buffer.create(32));
+    REQUIRE(reinterpret_cast<uintptr_t>(buffer.get()) % MEMORY_ALLOCATION_ALIGNMENT == 0);
+    wil::ThreadFailureCache cache;
+    auto moved = wistd::move(cache);
+    LOG_HR_MSG(E_FAIL, "%hs %s %d", "narrow", L"wide", 42);
+    REQUIRE(cache.GetFailure() == nullptr);
+    REQUIRE(moved.GetFailure());
+    REQUIRE(wcscmp(moved.GetFailure()->pszMessage, L"narrow wide 42") == 0);
+#ifdef WIL_ENABLE_EXCEPTIONS
+    const wil::ResultException exception(E_FAIL);
+    REQUIRE(exception.GetStatusCode() < 0);
+    const char* messages[4]{};
+    std::thread workers[4];
+    for (size_t i = 0; i < ARRAYSIZE(workers); ++i)
+    {
+        workers[i] = std::thread([&, i] { messages[i] = exception.what(); });
+    }
+    for (auto& worker : workers)
+    {
+        worker.join();
+    }
+    for (auto message : messages)
+    {
+        REQUIRE(message != nullptr);
+        REQUIRE(message == exception.what());
+    }
+    REQUIRE(__WIN32_FROM_HRESULT(E_ACCESSDENIED) == ERROR_ACCESS_DENIED);
+    REQUIRE(__WIN32_FROM_HRESULT(E_FAIL) == ERROR_INTERNAL_ERROR);
+    REQUIRE(__WIN32_FROM_HRESULT(HRESULT_FROM_NT(0xc0000022)) == ERROR_ACCESS_DENIED);
+    REQUIRE(wil::ResultFromException(WI_DIAGNOSTICS_INFO, wil::SupportedExceptions::ThrownOrAlloc, [] { throw std::bad_alloc{}; }) == E_OUTOFMEMORY);
+    REQUIRE(wil::ResultFromException(WI_DIAGNOSTICS_INFO, []() -> HRESULT { return E_ACCESSDENIED; }) == E_ACCESSDENIED);
+#endif
 }

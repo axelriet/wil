@@ -136,7 +136,7 @@ namespace details
     struct any_maker_base
     {
         std::any (*adapter)(void*);
-        void* inner;
+        void* inner = nullptr;
 
         WI_NODISCARD std::any operator()() const
         {
@@ -166,9 +166,9 @@ namespace details
         any_maker(F&& f)
         {
             adapter = [](auto maker) -> std::any {
-                return reinterpret_cast<F*>(maker)[0]();
+                return T((*static_cast<std::remove_reference_t<F>*>(maker))());
             };
-            inner = std::addressof(f);
+            inner = const_cast<void*>(static_cast<const void*>(std::addressof(f)));
         }
     };
 
@@ -177,6 +177,17 @@ namespace details
     {
     protected:
         inline static winrt::slim_mutex s_lock;
+
+        // Allocate under s_lock on first use so globals remain constant-initializable.
+        // A pending rundown must never match a new variable constructed at the same address.
+        inline static unsigned long long s_nextId{};
+        unsigned long long m_id{};
+
+        unsigned long long variable_id()
+        {
+            auto lock = winrt::slim_lock_guard(s_lock);
+            return m_id;
+        }
 
         struct apartment_variable_storage
         {
@@ -189,8 +200,8 @@ namespace details
 
             winrt::apartment_context context;
             typename test_hook::shutdown_type cookie;
-            // Variables are stored using the address of the apartment_variable_base<> as the key.
-            std::unordered_map<apartment_variable_base<leak_action, test_hook>*, std::any> variables;
+            // Variable IDs remain distinct even when a new object reuses an old address.
+            std::unordered_map<unsigned long long, std::any> variables;
         };
 
         // Apartment id -> variables storage.
@@ -226,6 +237,10 @@ namespace details
                         auto lock = winrt::slim_lock_guard(s_lock);
                         return s_apartmentStorage.get().extract(apartmentId);
                     }();
+                    if (variables.empty())
+                    {
+                        return;
+                    }
                     WI_ASSERT(variables.key() == apartmentId);
                     // The system implicitly releases the shutdown observer
                     // after invoking the callback and does not allow calling unregister
@@ -305,7 +320,7 @@ namespace details
                 auto lock = winrt::slim_lock_guard(s_lock);
                 auto variable_storage = ensure_current_apartment_variables();
 
-                auto variable = variable_storage->variables.find(this);
+                auto variable = variable_storage->variables.find(m_id);
                 if (variable != variable_storage->variables.end())
                 {
                     return variable->second;
@@ -320,7 +335,13 @@ namespace details
 
             // Another thread in the same apartment, or creator() itself, may have raced with this insertion. In that
             // case, we return the existing object and discard the newly created one.
-            return variable_storage->variables.insert({this, std::move(value)}).first->second;
+            if (!m_id)
+            {
+                ++s_nextId;
+                FAIL_FAST_IF(s_nextId == 0);
+                m_id = s_nextId;
+            }
+            return variable_storage->variables.try_emplace(m_id, std::move(value)).first->second;
         }
 
         // get pointer to current value or nullptr if no value has been set
@@ -330,7 +351,7 @@ namespace details
 
             if (auto variable_storage = get_current_apartment_variable_storage())
             {
-                auto variable = variable_storage->variables.find(this);
+                auto variable = variable_storage->variables.find(m_id);
                 if (variable != variable_storage->variables.end())
                 {
                     return &(variable->second);
@@ -348,7 +369,7 @@ namespace details
                 auto storage = s_apartmentStorage.get().find(test_hook::GetApartmentId());
                 FAIL_FAST_IF(storage == s_apartmentStorage.get().end());
                 auto& variable_storage = storage->second;
-                auto variable = variable_storage.variables.find(this);
+                auto variable = variable_storage.variables.find(m_id);
                 FAIL_FAST_IF(variable == variable_storage.variables.end());
                 variable->second.swap(value);
             }
@@ -357,18 +378,32 @@ namespace details
         // remove any current value
         void clear()
         {
+            clear_impl(variable_id());
+        }
+
+        static void clear_impl(unsigned long long variableId)
+        {
+            // Both user destructors and apartment unregistration may reenter or
+            // wait for OnUninitialize. Run them only after dropping s_lock.
+            typename std::remove_reference_t<decltype(s_apartmentStorage.get())>::node_type apartment;
+            typename decltype(apartment_variable_storage::variables)::node_type variable;
             auto lock = winrt::slim_lock_guard(s_lock);
-            if (auto variable_storage = get_current_apartment_variable_storage())
+            if (auto storage = get_current_apartment_variable_storage())
             {
-                variable_storage->variables.erase(this);
-                if (variable_storage->variables.size() == 0)
+                variable = storage->variables.extract(variableId);
+                if (storage->variables.empty())
                 {
-                    s_apartmentStorage.get().erase(test_hook::GetApartmentId());
+                    apartment = s_apartmentStorage.get().extract(test_hook::GetApartmentId());
                 }
             }
         }
 
         winrt::Windows::Foundation::IAsyncAction clear_all_apartments_async()
+        {
+            return clear_all_apartments_async_impl(variable_id());
+        }
+
+        static winrt::Windows::Foundation::IAsyncAction clear_all_apartments_async_impl(unsigned long long variableId)
         {
             // gather all the apartments that hold objects we need to destruct
             // (do not gather the objects themselves, because the apartment might
@@ -380,7 +415,7 @@ namespace details
                 auto lock = winrt::slim_lock_guard(s_lock);
                 for (auto& [id, storage] : s_apartmentStorage.get())
                 {
-                    auto variable = storage.variables.find(this);
+                    auto variable = storage.variables.find(variableId);
                     if (variable != storage.variables.end())
                     {
                         contexts.push_back(storage.context);
@@ -412,7 +447,7 @@ namespace details
                 try
                 {
                     co_await context;
-                    clear();
+                    clear_impl(variableId);
                 }
                 catch (winrt::hresult_error const& e)
                 {

@@ -2740,6 +2740,23 @@ TEST_CASE("StreamTests::Size", "[com][IStream]")
 #endif
 }
 
+TEST_CASE("StreamTests::CopyExact", "[com][IStream]")
+{
+    wil::com_ptr_nothrow<IStream> source, target;
+    REQUIRE_SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &source));
+    REQUIRE_SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &target));
+    REQUIRE_SUCCEEDED(source->Write("abcdef", 6, nullptr));
+    REQUIRE_SUCCEEDED(wil::stream_reset_nothrow(source.get()));
+    REQUIRE_SUCCEEDED(wil::stream_copy_exact_nothrow(source.get(), target.get(), 0));
+    REQUIRE_SUCCEEDED(wil::stream_copy_exact_nothrow(source.get(), target.get(), 2));
+    unsigned long long pos{};
+    REQUIRE_SUCCEEDED(wil::stream_get_position_nothrow(source.get(), &pos));
+    REQUIRE(pos == 2);
+    REQUIRE_SUCCEEDED(wil::stream_get_position_nothrow(target.get(), &pos));
+    REQUIRE(pos == 2);
+    REQUIRE(wil::stream_copy_exact_nothrow(source.get(), target.get(), 5) == HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
+}
+
 TEST_CASE("StreamTests::SeekStart", "[com][IStream]")
 {
     FakeStream stream;
@@ -3006,7 +3023,10 @@ TEST_CASE("COMEnumerator", "[com][enumerator]")
         static_assert(std::is_same_v<decltype(*std::declval<muffins_ctad_type>()), wil::com_ptr<IUnknown>&>);
 
         wil::com_ptr<IEnumString> enumString;
-        auto range = wil::make_range<wil::unique_cotaskmem_string>(enumString.get());
+        auto range = wil::make_range<wil::unique_cotaskmem_string>(enumString);
+        wil::com_ptr_nothrow<IEnumString> nothrowEnum;
+        auto empty = wil::make_range<wil::unique_cotaskmem_string>(nothrowEnum);
+        REQUIRE(empty.begin() == empty.end());
         static_assert(std::is_same_v<decltype(*(range.begin())), wil::unique_cotaskmem_string&>);
     }
 #if (NTDDI_VERSION >= NTDDI_VISTA)

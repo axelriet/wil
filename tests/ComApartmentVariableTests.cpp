@@ -159,6 +159,14 @@ static void TestApartmentVariableGetOrCreateForms()
     wil::apartment_variable<int, wil::apartment_variable_leak_action::fail_fast, platform> var;
     REQUIRE(var.get_or_create(fn) == 42);
     var.clear();
+    const auto constant = [] { return 2; };
+    REQUIRE(var.get_or_create(constant) == 2);
+    var.clear();
+    auto mutableCreator = [calls = 0]() mutable { return ++calls; };
+    REQUIRE(var.get_or_create(mutableCreator) == 1);
+    var.clear();
+    REQUIRE(var.get_or_create(mutableCreator) == 2);
+    var.clear();
     REQUIRE(var.get_or_create([&] {
         return 1;
     }) == 1);

@@ -2245,7 +2245,7 @@ namespace reg
 
         if (!::wil::reg::is_registry_not_found(hr))
         {
-            THROW_HR(HRESULT_FROM_WIN32(hr));
+            THROW_HR(hr);
         }
 
         return ::std::nullopt;
@@ -2382,6 +2382,16 @@ namespace reg
     {
         const reg_view_details::reg_view_nothrow regview{key};
         return regview.get_value<T>(subkey, value_name, *return_value);
+    }
+
+    inline HRESULT get_value_nothrow(HKEY key, _In_opt_ PCWSTR subkey, _In_opt_ PCWSTR value_name, ::wil::unique_process_heap_string& value) WI_NOEXCEPT
+    {
+        return reg_view_details::reg_view_nothrow{key}.get_value(subkey, value_name, value);
+    }
+
+    inline HRESULT get_value_nothrow(HKEY key, _In_opt_ PCWSTR value_name, ::wil::unique_process_heap_string& value) WI_NOEXCEPT
+    {
+        return ::wil::reg::get_value_nothrow(key, nullptr, value_name, value);
     }
 
     /**
@@ -2611,7 +2621,7 @@ namespace reg
      */
     inline HRESULT get_value_string_nothrow(HKEY key, _In_opt_ PCWSTR subkey, _In_opt_ PCWSTR value_name, ::wil::unique_bstr& return_value) WI_NOEXCEPT
     {
-        return ::wil::reg::get_value_nothrow(key, subkey, value_name, return_value.addressof());
+        return ::wil::reg::get_value_nothrow(key, subkey, value_name, return_value);
     }
 
     /**
@@ -2639,10 +2649,14 @@ namespace reg
      * @return HRESULT error code indicating success or failure (does not throw C++ exceptions)
      */
     inline HRESULT get_value_nothrow(HKEY key, _In_opt_ PCWSTR subkey, _In_opt_ PCWSTR value_name, ::wil::shared_bstr& return_value) WI_NOEXCEPT
+    try
     {
-        const reg_view_details::reg_view_nothrow regview{key};
-        return regview.get_value(subkey, value_name, return_value);
+        ::wil::unique_bstr value;
+        RETURN_IF_FAILED(::wil::reg::get_value_nothrow(key, subkey, value_name, value));
+        return_value = wistd::move(value);
+        return S_OK;
     }
+    CATCH_RETURN();
 
     /**
      * @brief Reads a REG_SZ value under a specified key
@@ -2669,7 +2683,7 @@ namespace reg
      */
     inline HRESULT get_value_string_nothrow(HKEY key, _In_opt_ PCWSTR subkey, _In_opt_ PCWSTR value_name, ::wil::shared_bstr& return_value) WI_NOEXCEPT
     {
-        return ::wil::reg::get_value_nothrow(key, subkey, value_name, return_value.addressof());
+        return ::wil::reg::get_value_nothrow(key, subkey, value_name, return_value);
     }
 
     /**
@@ -3087,7 +3101,11 @@ namespace reg
         {
             auto* const begin = reinterpret_cast<wchar_t*>(rawData.data());
             auto* const end = begin + rawData.size() / sizeof(wchar_t);
-            ::wil::reg::reg_view_details::get_cotaskmemstring_array_from_multistring_nothrow(begin, end, return_value);
+            return ::wil::reg::reg_view_details::get_cotaskmemstring_array_from_multistring_nothrow(begin, end, return_value);
+        }
+        else
+        {
+            return_value.reset();
         }
         return S_OK;
     }
@@ -3186,46 +3204,53 @@ namespace details
         unique_hkey m_keyToWatch;
         unique_event_nothrow m_eventHandle;
 
-        // While not strictly needed since this is ref counted the thread pool wait
-        // should be last to ensure that the other members are valid
-        // when it is destructed as it will reference them.
         unique_threadpool_wait m_threadPoolWait;
         bool m_isRecursive;
 
-        volatile long m_refCount = 1;
         srwlock m_lock;
+        DWORD m_callbackThread = 0;
+        bool m_closed = false;
+        bool m_deleteAfterCallback = false;
 
-        // Returns true if the ref-count can be increased from a non zero value,
-        // false it was zero implying that the object is in or on the way to the destructor.
-        // In this case ReleaseFromCallback() should not be called.
-        bool TryAddRef()
-        {
-            return ::InterlockedIncrement(&m_refCount) > 1;
-        }
-
-        void Release()
+        bool BeginCallback()
         {
             auto lock = m_lock.lock_exclusive();
-            if (0 == ::InterlockedDecrement(&m_refCount))
+            if (m_closed)
             {
-                lock.reset(); // leave the lock before deleting it.
-                delete this;
+                return false;
             }
+            m_callbackThread = ::GetCurrentThreadId();
+            return true;
+        }
+
+        void Close()
+        {
+            {
+                auto lock = m_lock.lock_exclusive();
+                m_closed = true;
+                if (m_callbackThread == ::GetCurrentThreadId())
+                {
+                    // The callback owns the last reference until the client returns.
+                    m_deleteAfterCallback = true;
+                    return;
+                }
+            }
+            // Disarm and drain outside the lock while all callback state is alive.
+            m_threadPoolWait.reset();
+            delete this;
         }
 
         void ReleaseFromCallback(bool rearm)
         {
             auto lock = m_lock.lock_exclusive();
-            if (0 == ::InterlockedDecrement(&m_refCount))
+            m_callbackThread = 0;
+            if (m_deleteAfterCallback)
             {
-                // Destroy the thread pool wait now to avoid the wait that would occur in the
-                // destructor. That wait would cause a deadlock since we are doing this from the callback.
                 ::CloseThreadpoolWait(m_threadPoolWait.release());
-                lock.reset(); // leave the lock before deleting it.
+                lock.reset();
                 delete this;
-                // Sleep(1); // Enable for testing to find use after free bugs.
             }
-            else if (rearm)
+            else if (!m_closed && rearm)
             {
                 ::SetThreadpoolWait(m_threadPoolWait.get(), m_eventHandle.get(), nullptr);
             }
@@ -3234,7 +3259,7 @@ namespace details
 
     inline void delete_registry_watcher_state(_In_opt_ registry_watcher_state* watcherStorage)
     {
-        watcherStorage->Release();
+        watcherStorage->Close();
     }
 
     typedef resource_policy<registry_watcher_state*, decltype(&details::delete_registry_watcher_state), details::delete_registry_watcher_state, details::pointer_access_none>
@@ -3296,7 +3321,7 @@ private:
 #endif
         __WIL_REGISTRY_CHANGE_CALLBACK_TEST
         const auto watcherState = static_cast<details::registry_watcher_state*>(context);
-        if (watcherState->TryAddRef())
+        if (watcherState->BeginCallback())
         {
             // using auto reset event so don't need to manually reset.
 
@@ -3314,9 +3339,9 @@ private:
             {
             case ERROR_SUCCESS:
             case ERROR_ACCESS_DENIED:
-                // Normal modification: send RegistryChangeKind::Modify and re-arm.
+                // Report the change, but only rearm if the registry accepted the next notification.
                 watcherState->m_callback(RegistryChangeKind::Modify);
-                watcherState->ReleaseFromCallback(true);
+                watcherState->ReleaseFromCallback(error == ERROR_SUCCESS);
                 break;
 
             case ERROR_KEY_DELETED:

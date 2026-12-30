@@ -2105,8 +2105,57 @@ void verify_try_string_generic_get_value_subkey()
 #endif
 } // namespace
 
+#if defined(__WIL_OBJBASE_H_)
+TEST_CASE("BasicRegistryTests::MultistringAllocationFailure", "[registry]")
+{
+    constexpr wchar_t text[] = L"a\0second\0third\0";
+    const auto first = text;
+    const auto last = first + ARRAYSIZE(text);
+    wil::unique_cotaskmem_array_ptr<wil::unique_cotaskmem_string> result;
+    using wil::reg::reg_view_details::get_cotaskmemstring_array_from_multistring_nothrow;
+    REQUIRE_SUCCEEDED(get_cotaskmemstring_array_from_multistring_nothrow(first, last, result));
+    REQUIRE(result.size() == 3);
+
+    bool failed = false;
+    HRESULT hr;
+    {
+        witest::detoured_thread_function<&::CoTaskMemAlloc> detour;
+        REQUIRE_SUCCEEDED(detour.reset([&](size_t bytes) -> void* {
+            if (!failed && bytes == sizeof(L"second"))
+            {
+                failed = true;
+                return nullptr;
+            }
+            return ::CoTaskMemAlloc(bytes);
+        }));
+        hr = get_cotaskmemstring_array_from_multistring_nothrow(first, last, result);
+    }
+    REQUIRE(failed);
+    REQUIRE(hr == E_OUTOFMEMORY);
+    REQUIRE(result.size() == 0);
+    REQUIRE(result.get() == nullptr);
+}
+#endif
+
 TEST_CASE("BasicRegistryTests::string types", "[registry]")
 {
+    SECTION("process heap strings support repeated reads and writes")
+    {
+        wil::unique_hkey hkey;
+        REQUIRE_SUCCEEDED(wil::reg::create_unique_key_nothrow(HKEY_CURRENT_USER, testSubkey, hkey, wil::reg::key_access::readwrite));
+        auto input = wil::make_process_heap_string_nothrow(L"longer than the initial value");
+        auto output = wil::make_process_heap_string_nothrow(L"short");
+        REQUIRE(input);
+        REQUIRE(output);
+        REQUIRE_SUCCEEDED(wil::reg::set_value_nothrow(hkey.get(), stringValueName, input));
+        REQUIRE_SUCCEEDED(wil::reg::get_value_nothrow(hkey.get(), stringValueName, output));
+        REQUIRE(wcscmp(input.get(), output.get()) == 0);
+        REQUIRE_SUCCEEDED(wil::reg::set_value_nothrow(hkey.get(), stringValueName, L""));
+        REQUIRE_SUCCEEDED(wil::reg::get_value_nothrow(hkey.get(), stringValueName, output));
+        REQUIRE(output);
+        REQUIRE(output.get()[0] == 0);
+    }
+
     SECTION("set_value_string_nothrow/get_value_string_nothrow: with opened key")
     {
         wil::unique_hkey hkey;

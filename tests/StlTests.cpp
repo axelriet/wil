@@ -402,6 +402,8 @@ TEST_CASE("StlTests::TestNonNullZStringView", "[stl][zstring_view][nonnull]")
         REQUIRE(emptyTail.empty());
 
         const char_type* nullPointer = nullptr;
+        REQUIRE(nullable_type{nullPointer}.data() == nullptr);
+        REQUIRE((nullable_type{nullPointer, 0}.data() == nullptr));
         REQUIRE_ERROR((nonnull_type{nullPointer}));
         REQUIRE_ERROR((nonnull_type{nullPointer, 0}));
         REQUIRE_ERROR((nonnull_type{nullableDefault}));

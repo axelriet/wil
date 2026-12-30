@@ -232,7 +232,7 @@ TEST_CASE("NetworkingTests::Verifying_constructors", "[networking]")
         // these raw value are in network byte order
         v6_test_sockaddr.sin6_port = htons(TestPort);
         v6_test_sockaddr.sin6_flowinfo = htonl(ULONG_MAX - 1);
-        v6_test_sockaddr.sin6_scope_id = htonl(ULONG_MAX - 1);
+        v6_test_sockaddr.sin6_scope_id = ULONG_MAX - 1;
         memcpy(&v6_test_sockaddr.sin6_addr, &Test_linklocal_in6_addr, sizeof(in6_addr));
 
         socket_address v6_addr{reinterpret_cast<sockaddr*>(&v6_test_sockaddr), sizeof(v6_test_sockaddr)};
@@ -281,7 +281,7 @@ TEST_CASE("NetworkingTests::Verifying_constructors", "[networking]")
         // these raw value are in network byte order
         v6_test_sockaddr.sin6_port = htons(TestPort);
         v6_test_sockaddr.sin6_flowinfo = htonl(ULONG_MAX - 1);
-        v6_test_sockaddr.sin6_scope_id = htonl(ULONG_MAX - 1);
+        v6_test_sockaddr.sin6_scope_id = ULONG_MAX - 1;
         memcpy(&v6_test_sockaddr.sin6_addr, &Test_linklocal_in6_addr, sizeof(in6_addr));
 
         socket_address v6_addr{&v6_test_sockaddr};
@@ -332,7 +332,7 @@ TEST_CASE("NetworkingTests::Verifying_constructors", "[networking]")
         // these raw value are in network byte order
         v6_test_sockaddr.sin6_port = htons(TestPort);
         v6_test_sockaddr.sin6_flowinfo = htonl(ULONG_MAX - 1);
-        v6_test_sockaddr.sin6_scope_id = htonl(ULONG_MAX - 1);
+        v6_test_sockaddr.sin6_scope_id = ULONG_MAX - 1;
         memcpy(&v6_test_sockaddr.sin6_addr, &Test_linklocal_in6_addr, sizeof(in6_addr));
 
         SOCKADDR_INET v6_inet_addr{};
@@ -390,7 +390,7 @@ TEST_CASE("NetworkingTests::Verifying_constructors", "[networking]")
         // these raw value are in network byte order
         v6_test_sockaddr.sin6_port = htons(TestPort);
         v6_test_sockaddr.sin6_flowinfo = htonl(ULONG_MAX - 1);
-        v6_test_sockaddr.sin6_scope_id = htonl(ULONG_MAX - 1);
+        v6_test_sockaddr.sin6_scope_id = ULONG_MAX - 1;
         memcpy(&v6_test_sockaddr.sin6_addr, &Test_linklocal_in6_addr, sizeof(in6_addr));
 
         SOCKET_ADDRESS v6_socketaddress{};
@@ -1584,7 +1584,7 @@ TEST_CASE("NetworkingTests::Verifying_set_functions", "[networking]")
         // these raw values are in network byte order
         v6_test_sockaddr.sin6_port = htons(TestPort);
         v6_test_sockaddr.sin6_flowinfo = htonl(123456);
-        v6_test_sockaddr.sin6_scope_id = htonl(234567);
+        v6_test_sockaddr.sin6_scope_id = 234567;
         memcpy(&v6_test_sockaddr.sin6_addr, &Test_linklocal_in6_addr, sizeof(in6_addr));
 
         wil::network::socket_address v6_addr{&v6_test_sockaddr};
@@ -1607,7 +1607,7 @@ TEST_CASE("NetworkingTests::Verifying_set_functions", "[networking]")
         v6_addr.set_scope_id(456789);
         // should be stored in network-byte-order
         REQUIRE(v6_addr.scope_id() == 456789);
-        REQUIRE(v6_addr.sockaddr_in6()->sin6_scope_id == htonl(456789));
+        REQUIRE(v6_addr.sockaddr_in6()->sin6_scope_id == 456789);
     }
 
     SECTION("verify swap")
@@ -1632,7 +1632,7 @@ TEST_CASE("NetworkingTests::Verifying_set_functions", "[networking]")
         // these raw values are in network byte order
         v6_test_sockaddr.sin6_port = htons(TestPort);
         v6_test_sockaddr.sin6_flowinfo = htonl(123456);
-        v6_test_sockaddr.sin6_scope_id = htonl(234567);
+        v6_test_sockaddr.sin6_scope_id = 234567;
         memcpy(&v6_test_sockaddr.sin6_addr, &Test_linklocal_in6_addr, sizeof(in6_addr));
 
         wil::network::socket_address v6_addr{&v6_test_sockaddr};
@@ -2687,4 +2687,23 @@ TEST_CASE("NetworkingTests::Verifying_addr_info", "[networking]")
 #endif
         }
     }
+}
+
+TEST_CASE("NetworkingTests::AddressBoundaries", "[networking]")
+{
+    using wil::network::socket_address;
+    socket_address address;
+    REQUIRE_FAILED(address.reset_address_nothrow("127.0.0.1:80"));
+    REQUIRE_FAILED(address.reset_address_nothrow(L"::1/64"));
+    auto cleanup = wil::network::WSAStartup_failfast();
+    wchar_t text[] = L"fe80::1%12";
+    SOCKADDR_IN6 native{};
+    int size = sizeof(native);
+    REQUIRE(WSAStringToAddressW(text, AF_INET6, nullptr, reinterpret_cast<SOCKADDR*>(&native), &size) == 0);
+    REQUIRE(socket_address(&native).scope_id() == 12);
+    socket_address other;
+    address.sockaddr_inet()->Ipv6.sin6_addr.u.Byte[0] = 1;
+    REQUIRE(address != other);
+    REQUIRE(other != address);
+    REQUIRE((other < address) != (address < other));
 }

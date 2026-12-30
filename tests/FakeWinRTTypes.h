@@ -172,6 +172,11 @@ struct FakeAsyncOperation
 
     IFACEMETHODIMP GetResults(Abi* results) override
     {
+        auto lock = m_lock.lock_shared();
+        if (m_status == ABI::Windows::Foundation::AsyncStatus::Started)
+        {
+            return E_ILLEGAL_METHOD_CALL;
+        }
         return m_storage.CopyTo(results);
     }
 

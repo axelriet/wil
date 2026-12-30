@@ -4,6 +4,12 @@
 #if WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
 TEST_CASE("EnumWindows", "[windowing]")
 {
+    const auto named = [](HWND) { return false; };
+    wil::for_each_window_nothrow(named);
+#ifdef WIL_ENABLE_EXCEPTIONS
+    wil::for_each_window(named);
+#endif
+
     // lambda can return a bool
     wil::for_each_window_nothrow([](HWND hwnd) {
         REQUIRE(IsWindow(hwnd));

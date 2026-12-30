@@ -108,23 +108,22 @@
     </Type>
 
     <Type Name="wil::details::shared_storage&lt;*&gt;">
-        <DisplayString Condition="m_ptr == 0">empty</DisplayString>
-        <DisplayString Condition="m_ptr != 0">{*m_ptr}</DisplayString>
-        <StringView>m_ptr</StringView>
+        <DisplayString Condition="m_ptr._Ptr == 0">empty</DisplayString>
+        <DisplayString Condition="m_ptr._Ptr != 0">{*m_ptr._Ptr}</DisplayString>
         <Expand>
-            <Item Name="[pointer]" Condition="m_ptr != 0">m_ptr</Item>
+            <Item Name="[pointer]" Condition="m_ptr._Ptr != 0">m_ptr._Ptr</Item>
         </Expand>
     </Type>
 
     <Type Name="wil::details::unique_storage&lt;wil::details::handle_null_resource_policy&lt;*&gt;&gt;">
-        <DisplayString Condition="m_ptr == 0">empty</DisplayString>
-        <DisplayString Condition="m_ptr != 0">{m_ptr}</DisplayString>
+        <DisplayString Condition="m_ptr == 0 || m_ptr == (void*)-1">empty</DisplayString>
+        <DisplayString Condition="m_ptr != 0 &amp;&amp; m_ptr != (void*)-1">{m_ptr}</DisplayString>
         <Expand>
         </Expand>
     </Type>
     <Type Name="wil::details::unique_storage&lt;wil::details::handle_invalid_resource_policy&lt;*&gt;&gt;">
-        <DisplayString Condition="m_ptr == 0">empty</DisplayString>
-        <DisplayString Condition="m_ptr != 0">{m_ptr}</DisplayString>
+        <DisplayString Condition="m_ptr == 0 || m_ptr == (void*)-1">empty</DisplayString>
+        <DisplayString Condition="m_ptr != 0 &amp;&amp; m_ptr != (void*)-1">{m_ptr}</DisplayString>
         <Expand>
         </Expand>
     </Type>

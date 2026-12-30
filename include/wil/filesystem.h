@@ -269,14 +269,18 @@ inline wil::unique_hfile TryCreateFileCanRecurseIntoDirectory(
     if (result)
     {
         FILE_ATTRIBUTE_TAG_INFO fati{};
-        if (GetFileInformationByHandleEx(result.get(), FileAttributeTagInfo, &fati, sizeof(fati)) &&
-            details::CanRecurseIntoDirectory(fati))
+        if (GetFileInformationByHandleEx(result.get(), FileAttributeTagInfo, &fati, sizeof(fati)))
         {
             if (fileFindData)
             {
                 // Refresh the found file's data now that we have secured the directory from external manipulation.
                 fileFindData->dwFileAttributes = fati.FileAttributes;
                 fileFindData->dwReserved0 = fati.ReparseTag;
+            }
+            if (!details::CanRecurseIntoDirectory(fati))
+            {
+                result.reset();
+                ::SetLastError(ERROR_DIRECTORY);
             }
         }
         else
@@ -342,6 +346,8 @@ inline HRESULT RemoveDirectoryRecursiveNoThrow(
             {
                 // Get a handle to the directory to delete, preventing it from being replaced to prevent writes which could be
                 // used to bypass permission checks, and verify that it is not a name surrogate (e.g. symlink, mount point, etc).
+                // Only act on attributes verified through the open handle, even if the entry was replaced.
+                fd.dwFileAttributes = 0;
                 wil::unique_hfile recursivelyDeletableDirectoryHandle = TryCreateFileCanRecurseIntoDirectory(pathToDelete.get(), &fd);
                 if (recursivelyDeletableDirectoryHandle)
                 {
@@ -351,7 +357,7 @@ inline HRESULT RemoveDirectoryRecursiveNoThrow(
                         WI_ClearFlag(localOptions, RemoveDirectoryOptions::KeepRootDirectory),
                         recursivelyDeletableDirectoryHandle.get()));
                 }
-                else if (WI_IsFlagSet(fd.dwFileAttributes, FILE_ATTRIBUTE_REPARSE_POINT))
+                else if (WI_AreAllFlagsSet(fd.dwFileAttributes, FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
                 {
                     // This is a directory reparse point that should not be recursed. Delete it without traversing into it.
                     RETURN_IF_WIN32_BOOL_FALSE(::RemoveDirectoryW(pathToDelete.get()));
@@ -359,7 +365,7 @@ inline HRESULT RemoveDirectoryRecursiveNoThrow(
                 else
                 {
                     // Failed to grab a handle to the file or to read its attributes. This is not safe to recurse.
-                    RETURN_WIN32(::GetLastError());
+                    RETURN_LAST_ERROR();
                 }
             }
             else
@@ -374,7 +380,8 @@ inline HRESULT RemoveDirectoryRecursiveNoThrow(
 
                     // Fail if the file does not have read-only set, likely just an ACL problem
                     DWORD fileAttr = ::GetFileAttributesW(pathToDelete.get());
-                    RETURN_LAST_ERROR_IF(!WI_IsFlagSet(fileAttr, FILE_ATTRIBUTE_READONLY));
+                    RETURN_LAST_ERROR_IF(fileAttr == INVALID_FILE_ATTRIBUTES);
+                    RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED), !WI_IsFlagSet(fileAttr, FILE_ATTRIBUTE_READONLY));
 
                     // Remove read-only flag, setting to NORMAL if completely empty
                     WI_ClearFlag(fileAttr, FILE_ATTRIBUTE_READONLY);
@@ -384,7 +391,7 @@ inline HRESULT RemoveDirectoryRecursiveNoThrow(
                     }
 
                     // Set the new attributes and try to delete the file again, returning any failure
-                    ::SetFileAttributesW(pathToDelete.get(), fileAttr);
+                    RETURN_IF_WIN32_BOOL_FALSE(::SetFileAttributesW(pathToDelete.get(), fileAttr));
                     RETURN_IF_WIN32_BOOL_FALSE(::DeleteFileW(pathToDelete.get()));
                 }
             }
@@ -482,9 +489,14 @@ struct next_entry_offset_iterator
     }
 
     //! Returns `true` when the two iterators refer to different elements
-    WI_NODISCARD bool operator!=(const next_entry_offset_iterator& other) const
+    WI_NODISCARD bool operator!=(const next_entry_offset_iterator& other) const WI_NOEXCEPT
     {
-        return current_ != other.current_;
+        return !(*this == other);
+    }
+
+    WI_NODISCARD bool operator==(const next_entry_offset_iterator& other) const WI_NOEXCEPT
+    {
+        return current_ == other.current_;
     }
 
     //! Pre-increment: advances to the next element in the chain (or to the end when the current element is the last).
@@ -516,12 +528,12 @@ struct next_entry_offset_iterator
     }
 
     //! Returns a copy of this iterator, enabling range-based `for`.
-    next_entry_offset_iterator<T> begin()
+    next_entry_offset_iterator<T> begin() const WI_NOEXCEPT
     {
         return *this;
     }
     //! Returns the past-the-end iterator, enabling range based `for`.
-    next_entry_offset_iterator<T> end()
+    next_entry_offset_iterator<T> end() const WI_NOEXCEPT
     {
         return next_entry_offset_iterator<T>();
     }
@@ -796,7 +808,7 @@ namespace details
 
         // void (wil::FolderChangeEvent event, PCWSTR fileName)
         wistd::function<void(FolderChangeEvent, PCWSTR)> m_callback;
-        unique_handle m_folderHandle;
+        unique_hfile m_folderHandle;
         BOOL m_isRecursive = FALSE;
         FolderChangeEvents m_filter = FolderChangeEvents::None;
         OVERLAPPED m_overlapped{};
@@ -858,12 +870,12 @@ private:
     // Factored into a standalone function to support Clang which does not support conversion of stateless lambdas
     // to __stdcall
     static void __stdcall callback(
-        PTP_CALLBACK_INSTANCE /* Instance */, void* context, void* /*overlapped*/, ULONG result, ULONG_PTR /* BytesTransferred */, TP_IO* /* Io */)
+        PTP_CALLBACK_INSTANCE /* Instance */, void* context, void* /*overlapped*/, ULONG result, ULONG_PTR bytesTransferred, TP_IO* /* Io */)
     {
         auto readerState = static_cast<details::folder_change_reader_state*>(context);
         // WI_ASSERT(overlapped == &readerState->m_overlapped);
 
-        if (result == ERROR_SUCCESS)
+        if (result == ERROR_SUCCESS && bytesTransferred != 0)
         {
             for (auto const& info :
                  create_next_entry_offset_iterator(reinterpret_cast<FILE_NOTIFY_INFORMATION*>(readerState->m_readBuffer)))
@@ -875,7 +887,7 @@ private:
                 readerState->m_callback(static_cast<FolderChangeEvent>(info.Action), relativeFileName);
             }
         }
-        else if (result == ERROR_NOTIFY_ENUM_DIR)
+        else if (result == ERROR_SUCCESS || result == ERROR_NOTIFY_ENUM_DIR)
         {
             readerState->m_callback(FolderChangeEvent::ChangesLost, __nullptr);
         }
@@ -1275,6 +1287,8 @@ wistd::unique_ptr<typename details::MapInfoClassToInfoStruct<infoClass>::type> G
     return result;
 }
 
+#endif // WIL_ENABLE_EXCEPTIONS
+
 // Helpers to make the CreateFileW API easier to use.
 // https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-createfilew
 
@@ -1337,6 +1351,7 @@ inline file_and_error_result try_open_file(
     return {handle, ::GetLastError()};
 }
 
+#ifdef WIL_ENABLE_EXCEPTIONS
 /** Opens an existing file using `OPEN_EXISTING`, throwing on failure.
 The exception-based counterpart to @ref try_open_file; see that function for details. */
 inline wil::unique_hfile open_file(
@@ -1350,6 +1365,8 @@ inline wil::unique_hfile open_file(
     THROW_WIN32_IF(result.last_error, !result.file.is_valid());
     return wistd::move(result.file);
 }
+
+#endif // WIL_ENABLE_EXCEPTIONS
 
 /// @cond
 namespace details
@@ -1452,7 +1469,7 @@ auto [handle, error] = wil::try_truncate_existing_file(filePath.c_str());
 @return A @ref file_and_error_result holding the resulting file handle and error code. */
 inline file_and_error_result try_truncate_existing_file(
     PCWSTR path,
-    DWORD dwDesiredAccess = GENERIC_READ | GENERIC_WRITE | GENERIC_WRITE,
+    DWORD dwDesiredAccess = GENERIC_READ | GENERIC_WRITE,
     DWORD dwShareMode = FILE_SHARE_READ,
     LPSECURITY_ATTRIBUTES lpSecurityAttributes = nullptr,
     DWORD dwFlagsAndAttributes = FILE_ATTRIBUTE_NORMAL,
@@ -1462,6 +1479,7 @@ inline file_and_error_result try_truncate_existing_file(
         path, dwDesiredAccess, dwShareMode, lpSecurityAttributes, dwFlagsAndAttributes, hTemplateFile);
 }
 
+#ifdef WIL_ENABLE_EXCEPTIONS
 /** Creates a new file using `CREATE_NEW`, throwing on failure.
 The exception-based counterpart to @ref try_create_new_file; see that function for details. */
 inline wil::unique_hfile create_new_file(

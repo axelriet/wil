@@ -1363,10 +1363,12 @@ namespace details
     template <typename UniqueAnyType>
     struct unique_any_array_deleter
     {
-        template <typename T>
-        void operator()(_Pre_opt_valid_ _Frees_ptr_opt_ T* ptr) const
+        void operator()(typename UniqueAnyType::pointer ptr) const WI_NOEXCEPT
         {
-            UniqueAnyType::policy::close_reset(ptr);
+            if (UniqueAnyType::policy::is_valid(ptr))
+            {
+                UniqueAnyType::policy::close_reset(ptr);
+            }
         }
     };
 
@@ -1922,6 +1924,7 @@ namespace details
         size_t lengthRequiredWithoutNull{};
         for (auto& string : make_range(strList, strCount))
         {
+            RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW), string.length >= __WI_SIZE_MAX - lengthRequiredWithoutNull);
             lengthRequiredWithoutNull += string.length;
         }
 
@@ -1992,7 +1995,12 @@ namespace details
     template <typename string_type>
     HRESULT str_vprintf_nothrow(string_type& result, _Printf_format_string_ PCWSTR pszFormat, va_list& argsVL)
     {
-        size_t lengthRequiredWithoutNull = _vscwprintf(pszFormat, argsVL);
+        va_list measure;
+        va_copy(measure, argsVL);
+        const int count = _vscwprintf(pszFormat, measure);
+        va_end(measure);
+        RETURN_HR_IF(E_INVALIDARG, count < 0);
+        const size_t lengthRequiredWithoutNull = static_cast<size_t>(count);
 
         string_maker<string_type> maker;
         RETURN_IF_FAILED(maker.make(nullptr, lengthRequiredWithoutNull));
@@ -3152,11 +3160,12 @@ auto wait_all(DWORD timeout_milliseconds, TObjects&&... objects)
         timeout_milliseconds, wistd::forward<TObjects>(objects)...);
 }
 
-template <typename alertable_policy_traits = wait_traits, typename... TObjects>
-auto wait_all(TObjects&&... objects)
+template <typename alertable_policy_traits = wait_traits, typename First, typename... TObjects,
+          wistd::enable_if_t<!wistd::is_convertible<First, DWORD>::value, int> = 0>
+auto wait_all(First&& first, TObjects&&... objects)
 {
     return details::wait_for_multiple_objects<details::wait_all_traits<alertable_policy_traits>, err_exception_policy>(
-        INFINITE, wistd::forward<TObjects>(objects)...);
+        INFINITE, wistd::forward<First>(first), wistd::forward<TObjects>(objects)...);
 }
 #endif // WIL_ENABLE_EXCEPTIONS
 
@@ -3169,11 +3178,12 @@ auto wait_all_failfast(DWORD timeout_milliseconds, TObjects&&... objects) WI_NOE
         timeout_milliseconds, wistd::forward<TObjects>(objects)...);
 }
 
-template <typename alertable_policy_traits = wait_traits, typename... TObjects>
-auto wait_all_failfast(TObjects&&... objects) WI_NOEXCEPT
+template <typename alertable_policy_traits = wait_traits, typename First, typename... TObjects,
+          wistd::enable_if_t<!wistd::is_convertible<First, DWORD>::value, int> = 0>
+auto wait_all_failfast(First&& first, TObjects&&... objects) WI_NOEXCEPT
 {
     return details::wait_for_multiple_objects<details::wait_all_traits<alertable_policy_traits>, err_failfast_policy>(
-        INFINITE, wistd::forward<TObjects>(objects)...);
+        INFINITE, wistd::forward<First>(first), wistd::forward<TObjects>(objects)...);
 }
 
 // returncode versions
@@ -3185,11 +3195,12 @@ auto wait_all_nothrow(DWORD timeout_milliseconds, TObjects&&... objects) WI_NOEX
         timeout_milliseconds, wistd::forward<TObjects>(objects)...);
 }
 
-template <typename alertable_policy_traits = wait_traits, typename... TObjects>
-auto wait_all_nothrow(TObjects&&... objects) WI_NOEXCEPT
+template <typename alertable_policy_traits = wait_traits, typename First, typename... TObjects,
+          wistd::enable_if_t<!wistd::is_convertible<First, DWORD>::value, int> = 0>
+auto wait_all_nothrow(First&& first, TObjects&&... objects) WI_NOEXCEPT
 {
     return details::wait_for_multiple_objects<details::wait_all_traits<alertable_policy_traits>, err_returncode_policy>(
-        INFINITE, wistd::forward<TObjects>(objects)...);
+        INFINITE, wistd::forward<First>(first), wistd::forward<TObjects>(objects)...);
 }
 
 //
@@ -3206,11 +3217,12 @@ auto wait_any(DWORD timeout_milliseconds, TObjects&&... objects)
         timeout_milliseconds, wistd::forward<TObjects>(objects)...);
 }
 
-template <typename alertable_policy_traits = wait_traits, typename... TObjects>
-auto wait_any(TObjects&&... objects)
+template <typename alertable_policy_traits = wait_traits, typename First, typename... TObjects,
+          wistd::enable_if_t<!wistd::is_convertible<First, DWORD>::value, int> = 0>
+auto wait_any(First&& first, TObjects&&... objects)
 {
     return details::wait_for_multiple_objects<details::wait_any_traits<alertable_policy_traits>, err_exception_policy>(
-        INFINITE, wistd::forward<TObjects>(objects)...);
+        INFINITE, wistd::forward<First>(first), wistd::forward<TObjects>(objects)...);
 }
 #endif // WIL_ENABLE_EXCEPTIONS
 
@@ -3223,11 +3235,12 @@ auto wait_any_failfast(DWORD timeout_milliseconds, TObjects&&... objects) WI_NOE
         timeout_milliseconds, wistd::forward<TObjects>(objects)...);
 }
 
-template <typename alertable_policy_traits = wait_traits, typename... TObjects>
-auto wait_any_failfast(TObjects&&... objects) WI_NOEXCEPT
+template <typename alertable_policy_traits = wait_traits, typename First, typename... TObjects,
+          wistd::enable_if_t<!wistd::is_convertible<First, DWORD>::value, int> = 0>
+auto wait_any_failfast(First&& first, TObjects&&... objects) WI_NOEXCEPT
 {
     return details::wait_for_multiple_objects<details::wait_any_traits<alertable_policy_traits>, err_failfast_policy>(
-        INFINITE, wistd::forward<TObjects>(objects)...);
+        INFINITE, wistd::forward<First>(first), wistd::forward<TObjects>(objects)...);
 }
 
 // returncode versions
@@ -3239,11 +3252,12 @@ auto wait_any_nothrow(DWORD timeout_milliseconds, TObjects&&... objects) WI_NOEX
         timeout_milliseconds, wistd::forward<TObjects>(objects)...);
 }
 
-template <typename alertable_policy_traits = wait_traits, typename... TObjects>
-auto wait_any_nothrow(TObjects&&... objects) WI_NOEXCEPT
+template <typename alertable_policy_traits = wait_traits, typename First, typename... TObjects,
+          wistd::enable_if_t<!wistd::is_convertible<First, DWORD>::value, int> = 0>
+auto wait_any_nothrow(First&& first, TObjects&&... objects) WI_NOEXCEPT
 {
     return details::wait_for_multiple_objects<details::wait_any_traits<alertable_policy_traits>, err_returncode_policy>(
-        INFINITE, wistd::forward<TObjects>(objects)...);
+        INFINITE, wistd::forward<First>(first), wistd::forward<TObjects>(objects)...);
 }
 
 // Event support
@@ -3998,6 +4012,10 @@ string_type make_unique_string_nothrow(
     {
         length = lengthToCopy;
     }
+    if (length > MAKE_UNIQUE_STRING_MAX_CCH || length >= __WI_SIZE_MAX / sizeof(*source))
+    {
+        return {};
+    }
     const size_t allocatedBytes = (length + 1) * sizeof(*source);
     auto result = static_cast<PWSTR>(details::string_allocator<string_type>::allocate(allocatedBytes));
 
@@ -4030,13 +4048,19 @@ string_type make_unique_ansistring_nothrow(
         FAIL_FAST_IF(!source);
         length = strlen(source);
     }
+    if (length > MAKE_UNIQUE_STRING_MAX_CCH || length == __WI_SIZE_MAX)
+    {
+        return {};
+    }
     const size_t allocSizeBytes = (length + 1) * sizeof(*source);
     auto result = static_cast<PSTR>(details::string_allocator<string_type>::allocate(allocSizeBytes));
     if (result)
     {
         if (source)
         {
-            memcpy_s(result, allocSizeBytes, source, allocSizeBytes - sizeof(*source));
+            const size_t lengthToCopy = strnlen(source, length);
+            memcpy_s(result, allocSizeBytes, source, lengthToCopy);
+            result[lengthToCopy] = '\0';
         }
         else
         {
@@ -5174,6 +5198,12 @@ namespace details
             return ::GlobalAlloc(GPTR, size);
         }
     };
+#ifndef WIL_NO_ANSI_STRINGS
+    template <>
+    struct string_allocator<unique_hglobal_ansistring> : string_allocator<unique_hglobal_string>
+    {
+    };
+#endif
 } // namespace details
 /// @endcond
 
@@ -5467,6 +5497,12 @@ namespace details
                 _When_((source != nullptr) && length == static_cast<size_t>(-1), _In_z_) const wchar_t* source,
             size_t length)
         {
+            if (source && length == static_cast<size_t>(-1))
+            {
+                length = wcslen(source);
+            }
+            // Explicit HSTRING lengths can include embedded nulls.
+            RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW), length >= 0xffffffffUL);
             if (source)
             {
                 RETURN_IF_FAILED(WindowsCreateString(source, static_cast<UINT32>(length), &m_value));
@@ -6031,7 +6067,7 @@ typedef shared_any<unique_bcrypt_secret> shared_bcrypt_secret;
 
 typedef weak_any<shared_bcrypt_algorithm> weak_bcrypt_algorithm;
 typedef weak_any<shared_bcrypt_hash> weak_bcrypt_hash;
-typedef weak_any<unique_bcrypt_key> weak_bcrypt_key;
+typedef weak_any<shared_bcrypt_key> weak_bcrypt_key;
 typedef weak_any<shared_bcrypt_secret> weak_bcrypt_secret;
 #endif // __WIL_BCRYPT_H_STL
 
@@ -6051,11 +6087,30 @@ using unique_midl_ptr = wistd::unique_ptr<details::ensure_trivially_destructible
 using unique_midl_string = unique_midl_ptr<wchar_t>;
 #ifndef WIL_NO_ANSI_STRINGS
 using unique_midl_ansistring = unique_midl_ptr<char>;
+
+inline PCSTR str_raw_ptr(const unique_midl_ansistring& str) WI_NOEXCEPT
+{
+    return str.get();
+}
 #endif
+
+inline PCWSTR str_raw_ptr(const unique_midl_string& str) WI_NOEXCEPT
+{
+    return str.get();
+}
 
 /// @cond
 namespace details
 {
+    template <>
+    struct view_from_string_t<unique_midl_string>
+    {
+        static string_view_t get(const unique_midl_string& str) WI_NOEXCEPT
+        {
+            return view_from_string(str.get());
+        }
+    };
+
     struct midl_allocator
     {
         static _Ret_opt_bytecap_(size) void* allocate(size_t size) WI_NOEXCEPT
@@ -6493,31 +6548,74 @@ inline unique_cotaskmem_string_secure make_cotaskmem_string_secure(_In_ PCWSTR s
 #define __WIL_OLE2_H_
 /// @endcond
 typedef unique_struct<STGMEDIUM, decltype(&::ReleaseStgMedium), ::ReleaseStgMedium> unique_stg_medium;
-struct unique_hglobal_locked : public unique_any<void*, decltype(&::GlobalUnlock), ::GlobalUnlock>
+struct unique_hglobal_locked
 {
+    using pointer = void*;
     unique_hglobal_locked() = delete;
 
-    explicit unique_hglobal_locked(HGLOBAL global) : unique_any<void*, decltype(&::GlobalUnlock), ::GlobalUnlock>(global)
+    explicit unique_hglobal_locked(HGLOBAL global) WI_NOEXCEPT
     {
-        // GlobalLock returns a pointer to the associated global memory block and that's what callers care about.
-        m_globalMemory = GlobalLock(global);
-        if (!m_globalMemory)
-        {
-            release();
-        }
+        reset(global);
     }
 
     explicit unique_hglobal_locked(STGMEDIUM& medium) : unique_hglobal_locked(medium.hGlobal)
     {
     }
 
-    WI_NODISCARD pointer get() const
+    unique_hglobal_locked(unique_hglobal_locked&& other) WI_NOEXCEPT
+    {
+        swap(other);
+    }
+
+    unique_hglobal_locked& operator=(unique_hglobal_locked&& other) WI_NOEXCEPT
+    {
+        unique_hglobal_locked temp(wistd::move(other));
+        swap(temp);
+        return *this;
+    }
+
+    void swap(unique_hglobal_locked& other) WI_NOEXCEPT
+    {
+        m_lock.swap(other.m_lock);
+        wistd::swap_wil(m_globalMemory, other.m_globalMemory);
+    }
+
+    void reset(HGLOBAL global = nullptr) WI_NOEXCEPT
+    {
+        // Acquire before releasing so that resetting to the same movable handle is safe.
+        m_globalMemory = global ? ::GlobalLock(global) : nullptr;
+        m_lock.reset(m_globalMemory ? global : nullptr);
+    }
+
+    HGLOBAL release() WI_NOEXCEPT
+    {
+        m_globalMemory = nullptr;
+        return m_lock.release();
+    }
+
+    WI_NODISCARD bool is_valid() const WI_NOEXCEPT
+    {
+        return m_globalMemory != nullptr;
+    }
+
+    WI_NODISCARD explicit operator bool() const WI_NOEXCEPT
+    {
+        return is_valid();
+    }
+
+    friend void swap(unique_hglobal_locked& left, unique_hglobal_locked& right) WI_NOEXCEPT
+    {
+        left.swap(right);
+    }
+
+    WI_NODISCARD pointer get() const WI_NOEXCEPT
     {
         return m_globalMemory;
     }
 
 private:
-    pointer m_globalMemory;
+    unique_any<HGLOBAL, decltype(&::GlobalUnlock), ::GlobalUnlock> m_lock;
+    pointer m_globalMemory{};
 };
 
 //! A type that calls OleUninitialize on destruction (or reset()).

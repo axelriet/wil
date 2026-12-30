@@ -188,6 +188,23 @@ namespace details
     __WI_LIBCPP_INLINE_VAR constexpr auto intsafe_conversion<short, unsigned long> = ShortToULong;
     template <>
     __WI_LIBCPP_INLINE_VAR constexpr auto intsafe_conversion<short, unsigned short> = ShortToUShort;
+#ifdef _CHAR_UNSIGNED
+    template <>
+    __WI_LIBCPP_INLINE_VAR constexpr auto intsafe_conversion<char, signed char> = UIntToInt8;
+    template <>
+    __WI_LIBCPP_INLINE_VAR constexpr auto intsafe_conversion<signed char, char> = IntToChar;
+#else
+    template <>
+    __WI_LIBCPP_INLINE_VAR constexpr auto intsafe_conversion<char, unsigned __int64> = Int8ToULongLong;
+    template <>
+    __WI_LIBCPP_INLINE_VAR constexpr auto intsafe_conversion<char, unsigned char> = Int8ToUChar;
+    template <>
+    __WI_LIBCPP_INLINE_VAR constexpr auto intsafe_conversion<char, unsigned int> = Int8ToUInt;
+    template <>
+    __WI_LIBCPP_INLINE_VAR constexpr auto intsafe_conversion<char, unsigned long> = Int8ToULong;
+    template <>
+    __WI_LIBCPP_INLINE_VAR constexpr auto intsafe_conversion<char, unsigned short> = Int8ToUShort;
+#endif
     template <>
     __WI_LIBCPP_INLINE_VAR constexpr auto intsafe_conversion<signed char, unsigned __int64> = Int8ToULongLong;
     template <>
@@ -389,7 +406,7 @@ _At_(*newTResult, _Out_range_(==, var)) HRESULT safe_cast_nothrow(const OldT var
 //      wil::safe_zero_extending_cast<ULONG_PTR>(-1)
 // will return 0x00000000`FFFFFFFF on a 64-bit system.
 template <typename NewT, typename OldT, wistd::enable_if_t<details::is_sign_extending_cast_v<NewT, OldT>, int> = 0>
-_Out_range_(==, var) NewT safe_zero_extending_cast(const OldT var)
+NewT safe_zero_extending_cast(const OldT var)
 {
     // The first cast is to an unsigned type of the same size as the original.  The second cast is to the
     // larger type.  Being an unsigned cast, the upper bits are zeroed out.

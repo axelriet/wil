@@ -278,7 +278,7 @@ struct TwoPhaseHStringConstructor
     //! Used to validate range of buffer when populating.
     WI_NODISCARD ULONG ByteSize() const
     {
-        return m_characterLength * sizeof(wchar_t);
+        return m_characterLength <= ULONG_MAX / sizeof(wchar_t) ? static_cast<ULONG>(m_characterLength * sizeof(wchar_t)) : 0;
     }
 
     /** Ensure that the size of the data provided is consistent with the pre-allocated buffer.
@@ -288,14 +288,19 @@ struct TwoPhaseHStringConstructor
     WI_NODISCARD HRESULT Validate(ULONG bytesRead) const
     {
         // Null termination is required for the buffer before calling WindowsPromoteStringBuffer().
-        RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_INVALID_DATA), (bytesRead != ByteSize()) || (Get()[m_characterLength] != L'\0'));
+        RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW), m_characterLength > ULONG_MAX / sizeof(wchar_t));
+        RETURN_HR_IF(E_OUTOFMEMORY, m_characterLength && !Get());
+        RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_INVALID_DATA), bytesRead != ByteSize() || (Get() && Get()[m_characterLength] != 0));
         return S_OK;
     }
 
 private:
     TwoPhaseHStringConstructor(UINT32 characterLength) : m_characterLength(characterLength)
     {
-        (void)m_maker.make(nullptr, characterLength);
+        if (characterLength <= ULONG_MAX / sizeof(wchar_t))
+        {
+            (void)m_maker.make(nullptr, characterLength);
+        }
     }
 
     UINT32 m_characterLength;
@@ -693,7 +698,7 @@ public:
 
         WI_NODISCARD ptrdiff_t operator-(const vector_iterator& other) const
         {
-            return m_i - other.m_i;
+            return static_cast<ptrdiff_t>(static_cast<long long>(m_i) - other.m_i);
         }
 
         WI_NODISCARD bool operator==(const vector_iterator& other) const
@@ -766,7 +771,7 @@ public:
 
     vector_range_nothrow(vector_range_nothrow&& other) WI_NOEXCEPT : m_v(other.m_v),
                                                                      m_size(other.m_size),
-                                                                     m_result(other.m_result),
+                                                                     m_result(other.m_result == &other.m_resultStorage ? &m_resultStorage : other.m_result),
                                                                      m_resultStorage(other.m_resultStorage),
                                                                      m_currentElement(wistd::move(other.m_currentElement))
     {
@@ -1086,6 +1091,7 @@ auto to_vector(VectorType* src)
     THROW_IF_FAILED(src->get_Size(&expected));
     if (expected > 0)
     {
+        THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW), expected == UINT32_MAX);
         output.resize(expected + 1);
         UINT32 fetched = 0;
         THROW_IF_FAILED(src->GetMany(0, static_cast<UINT32>(output.size()), reinterpret_cast<TResult*>(output.data()), &fetched));
@@ -1483,6 +1489,29 @@ namespace details
     ABI::Windows::Foundation::IAsyncOperationWithProgressCompletedHandler<T, P>* GetAsyncDelegateType(
         ABI::Windows::Foundation::IAsyncOperationWithProgress<T, P>*);
 
+    template <typename TIOperation>
+    HRESULT GetCompletionError(TIOperation operation, ABI::Windows::Foundation::AsyncStatus status) WI_NOEXCEPT
+    {
+        using ABI::Windows::Foundation::AsyncStatus;
+        if (status == AsyncStatus::Completed)
+        {
+            return S_OK;
+        }
+        Microsoft::WRL::ComPtr<ABI::Windows::Foundation::IAsyncInfo> info;
+        HRESULT hr = operation->QueryInterface(IID_PPV_ARGS(&info));
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+        HRESULT errorCode = E_UNEXPECTED;
+        hr = info->get_ErrorCode(&errorCode);
+        if (FAILED(hr) || FAILED(errorCode))
+        {
+            return FAILED(hr) ? hr : errorCode;
+        }
+        return status == AsyncStatus::Canceled ? HRESULT_FROM_WIN32(ERROR_CANCELLED) : E_UNEXPECTED;
+    }
+
     template <typename TBaseAgility, typename TIOperation, typename TFunction>
     HRESULT RunWhenCompleteAction(_In_ TIOperation operation, TFunction&& func) WI_NOEXCEPT
     {
@@ -1491,27 +1520,7 @@ namespace details
 
         auto callback = Callback<Implements<RuntimeClassFlags<ClassicCom>, TIDelegate, TBaseAgility>>(
             [func = wistd::forward<TFunction>(func)](TIOperation operation, ABI::Windows::Foundation::AsyncStatus status) mutable -> HRESULT {
-                HRESULT hr = S_OK;
-                if (status != ABI::Windows::Foundation::AsyncStatus::Completed) // avoid a potentially costly marshaled QI / call if we completed successfully
-                {
-                    // QI to the IAsyncInfo interface.  While all operations implement this, it is
-                    // possible that the stub has disconnected, causing the QI to fail.
-                    ComPtr<ABI::Windows::Foundation::IAsyncInfo> asyncInfo;
-                    hr = operation->QueryInterface(IID_PPV_ARGS(&asyncInfo));
-                    if (SUCCEEDED(hr))
-                    {
-                        // Save the error code result in a temporary variable to allow us
-                        // to also retrieve the result of the COM call.  If the stub has
-                        // disconnected, this call may fail.
-                        HRESULT errorCode = E_UNEXPECTED;
-                        hr = asyncInfo->get_ErrorCode(&errorCode);
-                        if (SUCCEEDED(hr))
-                        {
-                            // Return the operations error code to the caller.
-                            hr = errorCode;
-                        }
-                    }
-                }
+                const HRESULT hr = GetCompletionError(operation, status);
 
                 return CallAndHandleErrors(func, hr);
             });
@@ -1539,23 +1548,7 @@ namespace details
                 }
                 else
                 {
-                    // QI to the IAsyncInfo interface.  While all operations implement this, it is
-                    // possible that the stub has disconnected, causing the QI to fail.
-                    ComPtr<ABI::Windows::Foundation::IAsyncInfo> asyncInfo;
-                    hr = operation->QueryInterface(IID_PPV_ARGS(&asyncInfo));
-                    if (SUCCEEDED(hr))
-                    {
-                        // Save the error code result in a temporary variable to allow us
-                        // to also retrieve the result of the COM call.  If the stub has
-                        // disconnected, this call may fail.
-                        HRESULT errorCode = E_UNEXPECTED;
-                        hr = asyncInfo->get_ErrorCode(&errorCode);
-                        if (SUCCEEDED(hr))
-                        {
-                            // Return the operations error code to the caller.
-                            hr = errorCode;
-                        }
-                    }
+                    hr = GetCompletionError(operation, status);
                 }
 
                 return CallAndHandleErrors(func, hr, result.Get());
@@ -1620,34 +1613,18 @@ namespace details
         }
         RETURN_IF_FAILED(hr);
 
-        if (completedDelegate->GetStatus() != ABI::Windows::Foundation::AsyncStatus::Completed)
-        {
-            // QI to the IAsyncInfo interface.  While all operations implement this, it is
-            // possible that the stub has disconnected, causing the QI to fail.
-            Microsoft::WRL::ComPtr<ABI::Windows::Foundation::IAsyncInfo> asyncInfo;
-            hr = operation->QueryInterface(IID_PPV_ARGS(&asyncInfo));
-            if (SUCCEEDED(hr))
-            {
-                // Save the error code result in a temporary variable to allow us
-                // to also retrieve the result of the COM call.  If the stub has
-                // disconnected, this call may fail.
-                HRESULT errorCode = E_UNEXPECTED;
-                hr = asyncInfo->get_ErrorCode(&errorCode);
-                if (SUCCEEDED(hr))
-                {
-                    // Return the operations error code to the caller.
-                    hr = errorCode;
-                }
-            }
-            return hr; // leave it to the caller to log failures.
-        }
-        return S_OK;
+        return GetCompletionError(operation, completedDelegate->GetStatus());
     }
 
     template <typename TIOperation, typename TIResults>
     HRESULT WaitForCompletion(_In_ TIOperation operation, _Out_ TIResults result, COWAIT_FLAGS flags, DWORD timeoutValue, _Out_opt_ bool* timedOut) WI_NOEXCEPT
     {
         RETURN_IF_FAILED_EXPECTED(details::WaitForCompletion(operation, flags, timeoutValue, timedOut));
+        if (timedOut && *timedOut)
+        {
+            *result = {};
+            return S_OK;
+        }
         return operation->GetResults(result);
     }
 #endif // WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP | WINAPI_PARTITION_SYSTEM)
@@ -1889,26 +1866,29 @@ namespace details
     public:
         HRESULT RuntimeClassInitialize(const TResult& op)
         {
-            m_result = op;
+            return InitializeResult(m_result, op);
+        }
+
+        IFACEMETHODIMP put_Completed(ABI::Windows::Foundation::IAsyncOperationCompletedHandler<TResult>* handler) override
+        {
+            if (handler)
+            {
+                handler->Invoke(this, ABI::Windows::Foundation::AsyncStatus::Completed);
+            }
             return S_OK;
         }
 
-        IFACEMETHODIMP put_Completed(ABI::Windows::Foundation::IAsyncOperationCompletedHandler<TResult>* competed) override
+        IFACEMETHODIMP get_Completed(ABI::Windows::Foundation::IAsyncOperationCompletedHandler<TResult>** handler) override
         {
-            competed->Invoke(this, ABI::Windows::Foundation::AsyncStatus::Completed);
-            return S_OK;
-        }
-
-        IFACEMETHODIMP get_Completed(ABI::Windows::Foundation::IAsyncOperationCompletedHandler<TResult>** competed) override
-        {
-            *competed = nullptr;
+            RETURN_HR_IF_NULL(E_POINTER, handler);
+            *handler = nullptr;
             return S_OK;
         }
 
         IFACEMETHODIMP GetResults(TResult* result) override
         {
-            *result = m_result;
-            return S_OK;
+            RETURN_HR_IF_NULL(E_POINTER, result);
+            return m_result.CopyTo(result);
         }
 
         HRESULT OnStart() override
@@ -1923,8 +1903,19 @@ namespace details
         }
 
     private:
-        // needs to be MapToSmartType<TResult>::type to hold non trial types
-        TResult m_result{};
+        template <typename T>
+        static HRESULT InitializeResult(T& storage, const TResult& value)
+        {
+            storage = TResult(value);
+            return S_OK;
+        }
+
+        static HRESULT InitializeResult(MapToSmartType<HSTRING>::type& storage, HSTRING value)
+        {
+            return storage.Set(value);
+        }
+
+        typename MapToSmartType<TResult>::type m_result{};
     };
 
     extern const __declspec(selectany) wchar_t SyncAsyncActionName[] = L"SyncActionAction";
@@ -1944,15 +1935,19 @@ namespace details
         InspectableClass(InterfaceName_Windows_Foundation_IAsyncAction, TrustLevel::BaseTrust);
 
     public:
-        IFACEMETHODIMP put_Completed(ABI::Windows::Foundation::IAsyncActionCompletedHandler* competed) override
+        IFACEMETHODIMP put_Completed(ABI::Windows::Foundation::IAsyncActionCompletedHandler* handler) override
         {
-            competed->Invoke(this, ABI::Windows::Foundation::AsyncStatus::Completed);
+            if (handler)
+            {
+                handler->Invoke(this, ABI::Windows::Foundation::AsyncStatus::Completed);
+            }
             return S_OK;
         }
 
-        IFACEMETHODIMP get_Completed(ABI::Windows::Foundation::IAsyncActionCompletedHandler** competed) override
+        IFACEMETHODIMP get_Completed(ABI::Windows::Foundation::IAsyncActionCompletedHandler** handler) override
         {
-            *competed = nullptr;
+            RETURN_HR_IF_NULL(E_POINTER, handler);
+            *handler = nullptr;
             return S_OK;
         }
 

@@ -13,21 +13,21 @@ TEST_CASE("SafeCastTests::SafeCastThrowsTemplateCheck", "[safecast]")
         char orig = 1;
         wil::safe_cast<char>(orig);
         wil::safe_cast<signed char>(orig);
-        // wil::safe_cast<unsigned char>     (orig); // No available conversion in intsafe
+        wil::safe_cast<unsigned char>(orig);
         wil::safe_cast<short>(orig);
         wil::safe_cast<signed short>(orig);
-        // wil::safe_cast<unsigned short>    (orig); // No available conversion in intsafe
+        wil::safe_cast<unsigned short>(orig);
         wil::safe_cast<int>(orig);
         wil::safe_cast<signed int>(orig);
-        // wil::safe_cast<unsigned int>      (orig); // No available conversion in intsafe
+        wil::safe_cast<unsigned int>(orig);
         wil::safe_cast<long>(orig);
-        // wil::safe_cast<unsigned long>     (orig); // No available conversion in intsafe
+        wil::safe_cast<unsigned long>(orig);
         wil::safe_cast<__int64>(orig);
         wil::safe_cast<signed __int64>(orig);
-        // wil::safe_cast<unsigned __int64>  (orig); // No available conversion in intsafe
+        wil::safe_cast<unsigned __int64>(orig);
         wil::safe_cast<__int3264>(orig);
-        // wil::safe_cast<unsigned __int3264>(orig); // No available conversion in intsafe
-        // wil::safe_cast<wchar_t>           (orig); // No available conversion in intsafe
+        wil::safe_cast<unsigned __int3264>(orig);
+        wil::safe_cast<wchar_t>(orig);
     }
 
     SECTION("Signed char")

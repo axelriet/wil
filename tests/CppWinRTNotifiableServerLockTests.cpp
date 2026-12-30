@@ -31,7 +31,9 @@ TEST_CASE("CppWinRTComServerTests::NotifiableServerLock", "[cppwinrt_com_server]
 
     {
         auto server{winrt::make<Test>()};
+        REQUIRE(static_cast<bool>(winrt::get_module_lock()));
     }
 
     REQUIRE(released);
+    REQUIRE_FALSE(static_cast<bool>(winrt::get_module_lock()));
 }
