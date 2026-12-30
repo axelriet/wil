@@ -1,8 +1,8 @@
 #include "pch.h"
 
-// The conditional XXX_MSG macros with RESULT_LAZY_MESSAGE_ARGUMENTS set to 1; ResultTests.cpp tests the default (0). The
-// setting may differ between translation units, as it does in this test binary.
-#define RESULT_LAZY_MESSAGE_ARGUMENTS 1
+// The conditional XXX_MSG macros with WIL_RESULT_LAZY_MESSAGE_ARGUMENTS set to 1; ResultTests.cpp tests the default (0). The
+// two modes can coexist here because no shared definition depends on the setting.
+#define WIL_RESULT_LAZY_MESSAGE_ARGUMENTS 1
 
 #include <wil/result.h>
 
@@ -105,6 +105,48 @@ int Throwing(bool enabled)
 }
 #endif
 } // namespace
+
+// A capturing lambda would be ill-formed in these contexts. Higher diagnostic levels
+// also require a function name independently of the choice of eager or lazy arguments.
+#if RESULT_DIAGNOSTICS_LEVEL < 4
+namespace
+{
+HRESULT EagerDefaultArgument(HRESULT hr = WIL_EAGER_MESSAGE(LOG_IF_FAILED_MSG(S_OK, "default")))
+{
+    return hr;
+}
+} // namespace
+#endif
+
+TEST_CASE("LazyMessageArgumentsTests::EagerOverride", "[result]")
+{
+    static_assert(WIL_RESULT_LAZY_MESSAGE_ARGUMENTS == 1, "Exercise the override in a lazy build");
+    static_assert(RESULT_LAZY_MESSAGE_ARGUMENTS == 1, "Older consumers can still read the setting");
+    using Result = decltype(WIL_EAGER_MESSAGE(LOG_IF_FAILED_MSG(S_OK, "type")));
+    Result hr = S_OK;
+#if RESULT_DIAGNOSTICS_LEVEL < 4
+    REQUIRE(EagerDefaultArgument() == S_OK);
+#endif
+    evaluations = 0;
+    REQUIRE(WIL_EAGER_MESSAGE(LOG_IF_FAILED_MSG(hr, "%d", Counted(1))) == S_OK);
+    REQUIRE_FALSE(WIL_EAGER_MESSAGE(FAIL_FAST_IF_MSG(false, "%d", Counted(2))));
+    REQUIRE(evaluations == 2);
+#ifdef WIL_ENABLE_EXCEPTIONS
+    REQUIRE(WIL_EAGER_MESSAGE(THROW_IF_FAILED_MSG(hr, "%d", Counted(3))) == S_OK);
+    REQUIRE(evaluations == 3);
+    REQUIRE_THROWS_AS(WIL_EAGER_MESSAGE(LOG_IF_FAILED_MSG(hr, "%d", Throwing(true))), ArgumentException);
+#endif
+    // An eager call does not change the policy of subsequent calls.
+    evaluations = 0;
+    REQUIRE(LOG_IF_FAILED_MSG(hr, "%d", Counted(4)) == S_OK);
+    REQUIRE(evaluations == 0);
+    FailureCapture capture;
+    WIL_EAGER_MESSAGE(LOG_IF_FAILED_MSG(E_FAIL, "%hs", __func__));
+    wchar_t expected[256] = {};
+    swprintf_s(expected, L"%hs", __func__);
+    REQUIRE(capture.count == 1);
+    REQUIRE(wcscmp(capture.message, expected) == 0);
+}
 
 TEST_CASE("LazyMessageArgumentsTests::NotEvaluatedOnSuccess", "[result]")
 {
@@ -320,7 +362,7 @@ TEST_CASE("LazyMessageArgumentsTests::LastErrorReadBeforeArguments", "[result]")
 TEST_CASE("LazyMessageArgumentsTests::Noexcept", "[result]")
 {
     HRESULT hr = S_OK;
-    auto format = [](const auto&, bool) {};
+    auto format = [](const auto&, bool) noexcept {};
 
     static_assert(noexcept(__R_FN(Log_IfFailedMsg)(__R_INFO("hr") hr, format)), "Log_IfFailedMsg is noexcept");
     static_assert(noexcept(__R_FN(Log_GetLastErrorIfNullMsg)(__R_INFO("hr") & hr, format)), "Log_GetLastErrorIfNullMsg is noexcept");
@@ -334,6 +376,8 @@ TEST_CASE("LazyMessageArgumentsTests::Noexcept", "[result]")
     static_assert(noexcept(FAIL_FAST_IF_MSG(hr != S_OK, "%d", 1)), "FAIL_FAST_IF_MSG is noexcept");
 #ifdef WIL_ENABLE_EXCEPTIONS
     static_assert(!noexcept(THROW_IF_FAILED_MSG(hr, "%d", 1)), "THROW_IF_FAILED_MSG may throw");
+    static_assert(!noexcept(LOG_IF_FAILED_MSG(hr, "%d", Throwing(true))), "Log arguments may throw");
+    static_assert(!noexcept(FAIL_FAST_IF_MSG(hr != S_OK, "%d", Throwing(true))), "Fail-fast arguments may throw");
 #endif
 #endif
 
@@ -342,29 +386,22 @@ TEST_CASE("LazyMessageArgumentsTests::Noexcept", "[result]")
 }
 
 #ifdef WIL_ENABLE_EXCEPTIONS
-// A message argument that throws is not evaluated on success; on failure, an exception from it propagates out of a
-// THROW_ macro, and nothing is reported (out of a LOG_ or FAIL_FAST_ macro, it would end the process: they are noexcept)
+// On failure, argument exceptions propagate before logging, failing fast or throwing a WIL exception.
 TEST_CASE("LazyMessageArgumentsTests::ThrowingArguments", "[result]")
 {
     FailureCapture capture;
 
     REQUIRE(LOG_IF_FAILED_MSG(S_OK, "%d", Throwing(true)) == S_OK);
+    REQUIRE_FALSE(FAIL_FAST_IF_MSG(false, "%d", Throwing(true)));
     REQUIRE(THROW_IF_FAILED_MSG(S_OK, "%d", Throwing(true)) == S_OK);
     REQUIRE(THROW_LAST_ERROR_IF_MSG(false, "%d", Throwing(true)) == false);
     REQUIRE(capture.count == 0);
 
-    bool caught = false;
-
-    try
-    {
-        THROW_IF_FAILED_MSG(E_FAIL, "%d", Throwing(true));
-    }
-    catch (const ArgumentException&)
-    {
-        caught = true;
-    }
-
-    REQUIRE(caught);
+    REQUIRE_THROWS_AS(LOG_IF_FAILED_MSG(E_FAIL, "%d", Throwing(true)), ArgumentException);
+    REQUIRE_THROWS_AS(LOG_LAST_ERROR_IF_MSG(true, "%d", Throwing(true)), ArgumentException);
+    REQUIRE_THROWS_AS(FAIL_FAST_IF_MSG(true, "%d", Throwing(true)), ArgumentException);
+    REQUIRE_THROWS_AS(FAIL_FAST_IF_NULL_MSG(static_cast<int*>(nullptr), "%d", Throwing(true)), ArgumentException);
+    REQUIRE_THROWS_AS(THROW_IF_FAILED_MSG(E_FAIL, "%d", Throwing(true)), ArgumentException);
     REQUIRE(capture.count == 0);
 }
 #endif
@@ -417,6 +454,9 @@ TEST_CASE("LazyMessageArgumentsTests::ArgumentKinds", "[result]")
     REQUIRE(evaluations == 0);
     holder.Log();
     REQUIRE(wcscmp(capture.message, L"member 41") == 0);
+
+    LOG_IF_FAILED_MSG(E_FAIL, "nested %d", [value = 4] { return value; }());
+    REQUIRE(wcscmp(capture.message, L"nested 4") == 0);
 
     LogPack(1, 2);
     REQUIRE(wcscmp(capture.message, L"pack 1 2") == 0);

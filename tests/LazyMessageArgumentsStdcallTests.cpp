@@ -2,7 +2,7 @@
 // see CMakeLists.txt): LazyMessageArgumentsTests.cpp calls this unit, and both report failures through the same macros
 #include "pch.h"
 
-#define RESULT_LAZY_MESSAGE_ARGUMENTS 1
+#define WIL_RESULT_LAZY_MESSAGE_ARGUMENTS 1
 
 #include <windows.h>
 #include <wil/result.h>

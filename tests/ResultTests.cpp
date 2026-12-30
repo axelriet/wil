@@ -629,12 +629,13 @@ TEST_CASE("ResultTests::ErrorMacros", "[result]")
     REQUIRE_NOERROR(__FAIL_FAST_ASSERT_WIN32_BOOL_FALSE__(TRUE));
 }
 
-// With RESULT_LAZY_MESSAGE_ARGUMENTS at its default (0), the conditional LOG_XXX_MSG, FAIL_FAST_XXX_MSG and
+// With WIL_RESULT_LAZY_MESSAGE_ARGUMENTS at its default (0), the conditional LOG_XXX_MSG, FAIL_FAST_XXX_MSG and
 // THROW_XXX_MSG macros evaluate their message arguments on every use, success included, as they always did
 // (LazyMessageArgumentsTests.cpp tests the setting at 1)
 TEST_CASE("ResultTests::MessageArgumentsEvaluatedByDefault", "[result]")
 {
-    static_assert(RESULT_LAZY_MESSAGE_ARGUMENTS == 0, "The default");
+    static_assert(WIL_RESULT_LAZY_MESSAGE_ARGUMENTS == 0, "The default");
+    static_assert(RESULT_LAZY_MESSAGE_ARGUMENTS == WIL_RESULT_LAZY_MESSAGE_ARGUMENTS, "The legacy spelling follows the default");
 
     int evaluations = 0;
     auto counted = [&](int value) {

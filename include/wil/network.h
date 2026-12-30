@@ -867,10 +867,10 @@ namespace network
 
     inline void socket_address::reset(const SOCKET_ADDRESS* addr) WI_NOEXCEPT
     {
-        FAIL_FAST_IF_MSG(
+        WIL_EAGER_MESSAGE(FAIL_FAST_IF_MSG(
             addr->lpSockaddr && addr->iSockaddrLength > size(),
             "SOCKET_ADDRESS contains an unsupported sockaddr type - larger than an IPv4 or IPv6 address (%d)",
-            addr->iSockaddrLength);
+            addr->iSockaddrLength));
 
         ::memset(&m_sockaddr, 0, size());
         if (addr->lpSockaddr)

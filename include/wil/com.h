@@ -3297,7 +3297,7 @@ private:
             }
             else
             {
-                THROW_IF_FAILED_MSG(hr, "Failed to get next");
+                WIL_EAGER_MESSAGE(THROW_IF_FAILED_MSG(hr, "Failed to get next"));
             }
         }
     }

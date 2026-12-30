@@ -4,7 +4,8 @@
 #include <Windows.h>
 #include <cstdio>
 
-#define RESULT_LAZY_MESSAGE_ARGUMENTS 1
+#define WIL_LOCK_LAZY_MESSAGE_ARGUMENTS
+#define WIL_RESULT_LAZY_MESSAGE_ARGUMENTS 1
 #include <wil/result_macros.h>
 
 namespace

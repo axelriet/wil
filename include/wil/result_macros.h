@@ -185,9 +185,11 @@ WI_ODR_PRAGMA("WIL_FreeMemory", "0")
 //      0   - Branching will not happen inline to the macros
 //      1   - Branching is pushed into the calling function via __forceinline
 // The default value is '1'.  Note that XXX_MSG functions are always effectively mode '0' due to the
-// compiler's unwillingness to inline var-arg functions, unless RESULT_LAZY_MESSAGE_ARGUMENTS is '1'.
+// compiler's unwillingness to inline var-arg functions, unless WIL_RESULT_LAZY_MESSAGE_ARGUMENTS is '1'.
 
-// RESULT_LAZY_MESSAGE_ARGUMENTS
+// WIL_RESULT_LAZY_MESSAGE_ARGUMENTS
+// The former spelling RESULT_LAZY_MESSAGE_ARGUMENTS is accepted for compatibility. If both are defined
+// before including WIL they must agree.
 // For conditional macros that take a message (other than RETURN_XXX_MSG), this controls when the format
 // string and its arguments are evaluated.  The values are:
 //      0   - On every use of the macro, before the check, as ordinary function arguments
@@ -208,18 +210,20 @@ WI_ODR_PRAGMA("WIL_FreeMemory", "0")
 //        after them, so that they report the error of the checked call whatever the arguments do to it.  (With
 //        '0', an argument that changes the last error changes the error reported if the compiler evaluates it
 //        after the checked call: the order in which a call's arguments are evaluated is unspecified.)
-//      * The LOG_ and FAIL_FAST_ functions stay noexcept, and now evaluate the arguments: an argument that
-//        throws on failure ends the process (std::terminate) instead of propagating, and C++ Core Check no
-//        longer reports it (C26447) in a noexcept caller.  THROW_ propagates it.
-//      * Static analysis sees the arguments in the lambda, as in a function of its own.  PREfast checks the
-//        format string against them, as with '0', but no longer follows the paths of the calling function into
-//        them: it does not report a pointer that may be null dereferenced in an argument (C6011), and reports an
-//        index out of range there with less detail (C6385 without C6201).
+//      * If a message argument throws on failure, its exception propagates to the caller before reporting,
+//        even for LOG_ and FAIL_FAST_. As with '0', a noexcept caller must handle such exceptions itself.
+//      * PREfast analyzes the direct calls as with '0' to retain the return and fail-fast postconditions.
+//        The code generation pass still evaluates messages only on failure.
 //      * Cost: each use instantiates a lambda and may emit an additional reporter call. A successful check
 //        skips message evaluation, but code size, compile time and call overhead depend on the compiler,
 //        optimization and diagnostic settings. Compare optimized code for the consuming workload before
 //        enabling this setting for performance; it is off by default.
-// The arguments become code of the lambda, with the limits of a lambda:
+// If a specific call needs eager evaluation, wrap the whole conditional invocation, for example
+// WIL_EAGER_MESSAGE(LOG_IF_FAILED_MSG(hr, "%hs", __func__)). This always uses the direct overload, even
+// in lazy builds. It also evaluates message side effects on success. Prefer moving required side effects
+// out of diagnostics. The wrapper works in shared definitions regardless of the configured mode.
+//
+// Otherwise the arguments become code of the lambda, with the limits of a lambda:
 //      * __func__, __FUNCTION__, __FUNCSIG__, __PRETTY_FUNCTION__ and std::source_location::current() in an
 //        argument (or __FUNCTION__ spliced into the format string) describe the lambda, not the calling
 //        function, and _ReturnAddress() may too.  Read them into a local before the macro, or rely on
@@ -236,10 +240,15 @@ WI_ODR_PRAGMA("WIL_FreeMemory", "0")
 //        Wrap such a use in a lambda called on the spot, or move it into a function.
 //      * Before C++20, a lambda cannot appear in an unevaluated operand: the macros do not compile inside
 //        decltype, sizeof, noexcept() or typeid, nor, with clang when RESULT_DEBUG is not defined, inside
-//        WI_ASSERT, WI_VERIFY and the like (which check their expression with sizeof there).  Use a local.
-// The value may differ between translation units, as those of the settings above may.  An inline function that
-// uses these macros then gets a definition per value, and the linker keeps one of them: a function that relies
-// on the lazy evaluation (an argument valid only on failure) must see '1' in every translation unit.
+//        WI_ASSERT, WI_VERIFY and the like (which check their expression with sizeof there).
+// Keep this setting consistent across translation units that share inline functions or templates using these
+// macros. Different expansions in the same definition violate the one-definition rule. Link order can then
+// decide whether an argument is evaluated, even one that is only valid on failure.
+//
+// WIL_LOCK_LAZY_MESSAGE_ARGUMENTS
+// Define this project-wide before including WIL to require a consistent mode at link time on MSVC-compatible
+// toolchains. Rebuild all objects and static libraries. The check covers participating objects in one link,
+// not older headers or separately linked DLLs. By default, independent uses may still select different modes.
 
 // RESULT_DIAGNOSTICS_LEVEL_FAIL_FAST
 // RESULT_INCLUDE_CALLER_RETURNADDRESS_FAIL_FAST
@@ -274,11 +283,28 @@ WI_ODR_PRAGMA("WIL_FreeMemory", "0")
 #ifndef RESULT_INLINE_ERROR_TESTS_FAIL_FAST
 #define RESULT_INLINE_ERROR_TESTS_FAIL_FAST RESULT_INLINE_ERROR_TESTS
 #endif
-#ifndef RESULT_LAZY_MESSAGE_ARGUMENTS
-#define RESULT_LAZY_MESSAGE_ARGUMENTS 0
+#ifndef WIL_RESULT_LAZY_MESSAGE_ARGUMENTS
+#ifdef RESULT_LAZY_MESSAGE_ARGUMENTS
+#define WIL_RESULT_LAZY_MESSAGE_ARGUMENTS RESULT_LAZY_MESSAGE_ARGUMENTS
+#else
+#define WIL_RESULT_LAZY_MESSAGE_ARGUMENTS 0
 #endif
-#if (RESULT_LAZY_MESSAGE_ARGUMENTS != 0) && (RESULT_LAZY_MESSAGE_ARGUMENTS != 1)
-#error Invalid value for 'RESULT_LAZY_MESSAGE_ARGUMENTS'; valid values are 0 and 1
+#endif
+#if (WIL_RESULT_LAZY_MESSAGE_ARGUMENTS != 0) && (WIL_RESULT_LAZY_MESSAGE_ARGUMENTS != 1)
+#error Invalid value for 'WIL_RESULT_LAZY_MESSAGE_ARGUMENTS'; valid values are 0 and 1
+#endif
+#ifndef RESULT_LAZY_MESSAGE_ARGUMENTS
+#define RESULT_LAZY_MESSAGE_ARGUMENTS WIL_RESULT_LAZY_MESSAGE_ARGUMENTS
+#elif RESULT_LAZY_MESSAGE_ARGUMENTS != WIL_RESULT_LAZY_MESSAGE_ARGUMENTS
+#error RESULT_LAZY_MESSAGE_ARGUMENTS and WIL_RESULT_LAZY_MESSAGE_ARGUMENTS must agree
+#endif
+// Keep the original mismatch key so objects compiled before the rename still participate.
+#if !defined(WIL_LOCK_LAZY_MESSAGE_ARGUMENTS)
+WI_ODR_PRAGMA("RESULT_LAZY_MESSAGE_ARGUMENTS", "unlocked")
+#elif WIL_RESULT_LAZY_MESSAGE_ARGUMENTS == 1
+WI_ODR_PRAGMA("RESULT_LAZY_MESSAGE_ARGUMENTS", "1")
+#else
+WI_ODR_PRAGMA("RESULT_LAZY_MESSAGE_ARGUMENTS", "0")
 #endif
 /// @endcond
 
@@ -837,7 +863,7 @@ WI_ODR_PRAGMA("WIL_FreeMemory", "0")
 #define __WI_CHECK_MSG_FMT(fmt, ...) fmt, ##__VA_ARGS__
 #endif
 
-// The message of a conditional LOG_XXX_MSG, FAIL_FAST_XXX_MSG or THROW_XXX_MSG macro (see RESULT_LAZY_MESSAGE_ARGUMENTS
+// The message of a conditional LOG_XXX_MSG, FAIL_FAST_XXX_MSG or THROW_XXX_MSG macro (see WIL_RESULT_LAZY_MESSAGE_ARGUMENTS
 // above): the format string and its arguments when the setting is 0, as for the other _MSG macros; when it is 1, a
 // lambda that the conditional method calls only when the check fails, with a reporter ('reporter', in the macro's
 // family: __R or __RFF) and 'true', and that passes them, as var-args, to the reporter's Report (see the conditional
@@ -845,7 +871,7 @@ WI_ODR_PRAGMA("WIL_FreeMemory", "0")
 // argument is an extension, whose warning (-Wc++20-extensions, on by default) is silenced inside the message.
 // PREfast needs the direct overloads to model fail-fast and return postconditions.
 // The code generation pass retains lazy evaluation.
-#if (RESULT_LAZY_MESSAGE_ARGUMENTS == 1) && !defined(_PREFAST_)
+#if (WIL_RESULT_LAZY_MESSAGE_ARGUMENTS == 1) && !defined(_PREFAST_)
 #if defined(__clang__) && defined(__has_warning)
 #if __has_warning("-Wc++20-extensions")
 #define __WI_MSG_ARGS_WARNINGS_S __WI_PUSH_WARNINGS __WI_CLANG_DISABLE_WARNING(-Wc++20-extensions)
@@ -856,18 +882,104 @@ WI_ODR_PRAGMA("WIL_FreeMemory", "0")
 #define __WI_MSG_ARGS_WARNINGS_S
 #define __WI_MSG_ARGS_WARNINGS_E
 #endif
+// Only C++20 and later allow lambdas in unevaluated operands. Before then the message itself
+// can contain a lambda, so conservatively allow the formatter to throw. Exclude the unreachable
+// wprintf format check from the exception specification.
+#if __WI_LIBCPP_STD_VER >= 20
+#define __WI_MSG_NOEXCEPT(family, report, fmt, ...) \
+    noexcept(noexcept(report(family##_CONDITIONAL_LAZY_FIELDS_CALL(__wilReport) __wilReport.m_value, fmt, ##__VA_ARGS__)))
+#else
+#define __WI_MSG_NOEXCEPT(family, report, fmt, ...)
+#endif
+#define __WI_LAZY_NOEXCEPT(reporter) noexcept(noexcept(format(wistd::declval<const reporter&>(), true)))
+
 // clang-format off
 #define __WI_MSG_ARGS(family, reporter, fmt, ...) \
-    __WI_MSG_ARGS_WARNINGS_S [&](const family##_LAZY_REPORTER_TYPE(reporter) & __wilReport, bool __wilFailed) { \
+    __WI_MSG_ARGS_IMPL(family, reporter, family##_CALL_INTERNAL_REPORT(family##_LAZY_REPORTER_TYPE(reporter), Report), fmt, ##__VA_ARGS__)
+#define __WI_MSG_ARGS_IMPL(family, reporter, report, fmt, ...) \
+    __WI_MSG_ARGS_WARNINGS_S [&](const family##_LAZY_REPORTER_TYPE(reporter) & __wilReport, bool __wilFailed) \
+        __WI_MSG_NOEXCEPT(family, report, fmt, ##__VA_ARGS__) { \
         if (__wilFailed) \
         { \
-            family##_CALL_INTERNAL_REPORT(family##_LAZY_REPORTER_TYPE(reporter), Report)( \
-                family##_CONDITIONAL_LAZY_FIELDS_CALL(__wilReport) __wilReport.m_value, __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__)); \
+            report(family##_CONDITIONAL_LAZY_FIELDS_CALL(__wilReport) __wilReport.m_value, __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__)); \
         } \
     } __WI_MSG_ARGS_WARNINGS_E
 // clang-format on
 #else
 #define __WI_MSG_ARGS(family, reporter, fmt, ...) __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__)
+#endif
+
+// Token pasting keeps the invocation unexpanded until the direct form has been selected.
+// The argument must be a conditional LOG_, FAIL_FAST_ or THROW_ message macro invocation.
+#define WIL_EAGER_MESSAGE(call) __WI_EAGER_##call
+
+#define __WI_EAGER_LOG_IF_FAILED_MSG(hr, fmt, ...) \
+    __R_FN(Log_IfFailedMsg)(__R_INFO(#hr) wil::verify_hresult(hr), __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_LOG_IF_WIN32_BOOL_FALSE_MSG(win32BOOL, fmt, ...) \
+    __R_FN(Log_IfWin32BoolFalseMsg)(__R_INFO(#win32BOOL) wil::verify_BOOL(win32BOOL), __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_LOG_IF_WIN32_ERROR_MSG(win32err, fmt, ...) \
+    __R_FN(Log_IfWin32ErrorMsg)(__R_INFO(#win32err) win32err, __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_LOG_IF_NULL_ALLOC_MSG(ptr, fmt, ...) \
+    __R_FN(Log_IfNullAllocMsg)(__R_INFO(#ptr) ptr, __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_LOG_HR_IF_MSG(hr, condition, fmt, ...) \
+    __R_FN(Log_HrIfMsg)( \
+        __R_INFO(#condition) wil::verify_hresult(hr), wil::verify_bool(condition), __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_LOG_HR_IF_NULL_MSG(hr, ptr, fmt, ...) \
+    __R_FN(Log_HrIfNullMsg)(__R_INFO(#ptr) wil::verify_hresult(hr), ptr, __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_LOG_LAST_ERROR_IF_MSG(condition, fmt, ...) \
+    __R_FN(Log_GetLastErrorIfMsg)(__R_INFO(#condition) wil::verify_bool(condition), __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_LOG_LAST_ERROR_IF_NULL_MSG(ptr, fmt, ...) \
+    __R_FN(Log_GetLastErrorIfNullMsg)(__R_INFO(#ptr) ptr, __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_LOG_IF_NTSTATUS_FAILED_MSG(status, fmt, ...) \
+    __R_FN(Log_IfNtStatusFailedMsg)(__R_INFO(#status) status, __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+
+#define __WI_EAGER_FAIL_FAST_IF_FAILED_MSG(hr, fmt, ...) \
+    __RFF_FN(FailFast_IfFailedMsg)(__RFF_INFO(#hr) wil::verify_hresult(hr), __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_FAIL_FAST_IF_WIN32_BOOL_FALSE_MSG(win32BOOL, fmt, ...) \
+    __RFF_FN(FailFast_IfWin32BoolFalseMsg)(__RFF_INFO(#win32BOOL) wil::verify_BOOL(win32BOOL), __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_FAIL_FAST_IF_WIN32_ERROR_MSG(win32err, fmt, ...) \
+    __RFF_FN(FailFast_IfWin32ErrorMsg)(__RFF_INFO(#win32err) win32err, __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_FAIL_FAST_IF_NULL_ALLOC_MSG(ptr, fmt, ...) \
+    __RFF_FN(FailFast_IfNullAllocMsg)(__RFF_INFO(#ptr) ptr, __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_FAIL_FAST_HR_IF_MSG(hr, condition, fmt, ...) \
+    __RFF_FN(FailFast_HrIfMsg)( \
+        __RFF_INFO(#condition) wil::verify_hresult(hr), wil::verify_bool(condition), __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_FAIL_FAST_HR_IF_NULL_MSG(hr, ptr, fmt, ...) \
+    __RFF_FN(FailFast_HrIfNullMsg)(__RFF_INFO(#ptr) wil::verify_hresult(hr), ptr, __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_FAIL_FAST_LAST_ERROR_IF_MSG(condition, fmt, ...) \
+    __RFF_FN(FailFast_GetLastErrorIfMsg)(__RFF_INFO(#condition) wil::verify_bool(condition), __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_FAIL_FAST_LAST_ERROR_IF_NULL_MSG(ptr, fmt, ...) \
+    __RFF_FN(FailFast_GetLastErrorIfNullMsg)(__RFF_INFO(#ptr) ptr, __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_FAIL_FAST_IF_NTSTATUS_FAILED_MSG(status, fmt, ...) \
+    __RFF_FN(FailFast_IfNtStatusFailedMsg)(__RFF_INFO(#status) status, __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_FAIL_FAST_IF_MSG(condition, fmt, ...) \
+    __RFF_FN(FailFast_IfMsg)(__RFF_INFO(#condition) wil::verify_bool(condition), __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_FAIL_FAST_IF_NULL_MSG(ptr, fmt, ...) \
+    __RFF_FN(FailFast_IfNullMsg)(__RFF_INFO(#ptr) ptr, __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+
+#ifdef WIL_ENABLE_EXCEPTIONS
+#define __WI_EAGER_THROW_IF_FAILED_MSG(hr, fmt, ...) \
+    __R_FN(Throw_IfFailedMsg)(__R_INFO(#hr) wil::verify_hresult(hr), __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_THROW_IF_WIN32_BOOL_FALSE_MSG(win32BOOL, fmt, ...) \
+    __R_FN(Throw_IfWin32BoolFalseMsg)(__R_INFO(#win32BOOL) wil::verify_BOOL(win32BOOL), __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_THROW_IF_WIN32_ERROR_MSG(win32err, fmt, ...) \
+    __R_FN(Throw_IfWin32ErrorMsg)(__R_INFO(#win32err) win32err, __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_THROW_IF_NULL_ALLOC_MSG(ptr, fmt, ...) \
+    __R_FN(Throw_IfNullAllocMsg)(__R_INFO(#ptr) ptr, __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_THROW_HR_IF_MSG(hr, condition, fmt, ...) \
+    __R_FN(Throw_HrIfMsg)( \
+        __R_INFO(#condition) wil::verify_hresult(hr), wil::verify_bool(condition), __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_THROW_HR_IF_NULL_MSG(hr, ptr, fmt, ...) \
+    __R_FN(Throw_HrIfNullMsg)(__R_INFO(#ptr) wil::verify_hresult(hr), ptr, __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_THROW_WIN32_IF_MSG(win32err, condition, fmt, ...) \
+    __R_FN(Throw_Win32IfMsg)( \
+        __R_INFO(#condition) wil::verify_win32(win32err), wil::verify_bool(condition), __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_THROW_LAST_ERROR_IF_MSG(condition, fmt, ...) \
+    __R_FN(Throw_GetLastErrorIfMsg)(__R_INFO(#condition) wil::verify_bool(condition), __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_THROW_LAST_ERROR_IF_NULL_MSG(ptr, fmt, ...) \
+    __R_FN(Throw_GetLastErrorIfNullMsg)(__R_INFO(#ptr) ptr, __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
+#define __WI_EAGER_THROW_IF_NTSTATUS_FAILED_MSG(status, fmt, ...) \
+    __R_FN(Throw_IfNtStatusFailedMsg)(__R_INFO(#status) status, __WI_CHECK_MSG_FMT(fmt, ##__VA_ARGS__))
 #endif
 
 // Helpers for return macros
@@ -6341,8 +6453,8 @@ namespace details
             return status;
         }
 
-#if (RESULT_LAZY_MESSAGE_ARGUMENTS == 1) && !defined(_PREFAST_)
-        // The conditional methods of the LOG_XXX_MSG macros when RESULT_LAZY_MESSAGE_ARGUMENTS is 1. 'format' is the
+#if (WIL_RESULT_LAZY_MESSAGE_ARGUMENTS == 1) && !defined(_PREFAST_)
+        // The conditional methods of the LOG_XXX_MSG macros when WIL_RESULT_LAZY_MESSAGE_ARGUMENTS is 1. 'format' is the
         // lambda of the macro (see __WI_MSG_ARGS), which the method calls only when the check fails, with a reporter
         // and 'true'. A reporter holds the diagnostics and the value to report. The lambda passes them, and the format
         // string and its arguments as var-args, to the reporter's Report, which passes them on, as the var-arg
@@ -6427,7 +6539,8 @@ namespace details
 
         template <__R_CONDITIONAL_PARTIAL_TEMPLATE typename TFormat, __R_ENABLE_IF_IS_CLASS(TFormat)>
         _Post_satisfies_(return == hr)
-            __R_CONDITIONAL_TEMPLATE_METHOD(HRESULT, Log_IfFailedMsg)(__R_CONDITIONAL_FN_PARAMS HRESULT hr, const TFormat& format) WI_NOEXCEPT
+            __R_CONDITIONAL_TEMPLATE_METHOD(HRESULT, Log_IfFailedMsg)(__R_CONDITIONAL_FN_PARAMS HRESULT hr, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__R_LAZY_NS_NAME::_Log_HrMsgLazyReporter)
         {
             if (FAILED(hr)) __WI_UNLIKELY
             {
@@ -6439,7 +6552,8 @@ namespace details
 
         template <__R_CONDITIONAL_PARTIAL_TEMPLATE typename TFormat, __R_ENABLE_IF_IS_CLASS(TFormat)>
         _Post_satisfies_(return == ret)
-            __R_CONDITIONAL_TEMPLATE_METHOD(BOOL, Log_IfWin32BoolFalseMsg)(__R_CONDITIONAL_FN_PARAMS BOOL ret, const TFormat& format) WI_NOEXCEPT
+            __R_CONDITIONAL_TEMPLATE_METHOD(BOOL, Log_IfWin32BoolFalseMsg)(__R_CONDITIONAL_FN_PARAMS BOOL ret, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__R_LAZY_NS_NAME::_Log_GetLastErrorMsgLazyReporter)
         {
             if (!ret) __WI_UNLIKELY
             {
@@ -6452,7 +6566,8 @@ namespace details
 
         template <__R_CONDITIONAL_PARTIAL_TEMPLATE typename TFormat, __R_ENABLE_IF_IS_CLASS(TFormat)>
         _Post_satisfies_(return == err)
-            __R_CONDITIONAL_TEMPLATE_METHOD(DWORD, Log_IfWin32ErrorMsg)(__R_CONDITIONAL_FN_PARAMS DWORD err, const TFormat& format) WI_NOEXCEPT
+            __R_CONDITIONAL_TEMPLATE_METHOD(DWORD, Log_IfWin32ErrorMsg)(__R_CONDITIONAL_FN_PARAMS DWORD err, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__R_LAZY_NS_NAME::_Log_Win32MsgLazyReporter)
         {
             if (FAILED_WIN32(err)) __WI_UNLIKELY
             {
@@ -6464,7 +6579,8 @@ namespace details
 
         template <__R_CONDITIONAL_PARTIAL_TEMPLATE typename PointerT, typename TFormat, __R_ENABLE_IF_IS_NOT_CLASS(PointerT), __R_ENABLE_IF_IS_CLASS(TFormat)>
         _Post_satisfies_(return == pointer) __R_CONDITIONAL_TEMPLATE_METHOD(PointerT, Log_IfNullAllocMsg)(
-            __R_CONDITIONAL_FN_PARAMS _Pre_maybenull_ PointerT pointer, const TFormat& format) WI_NOEXCEPT
+            __R_CONDITIONAL_FN_PARAMS _Pre_maybenull_ PointerT pointer, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__R_LAZY_NS_NAME::_Log_HrMsgLazyReporter)
         {
             if (pointer == nullptr) __WI_UNLIKELY
             {
@@ -6475,7 +6591,8 @@ namespace details
         }
 
         template <__R_CONDITIONAL_PARTIAL_TEMPLATE typename PointerT, typename TFormat, __R_ENABLE_IF_IS_CLASS(PointerT), __R_ENABLE_IF_IS_CLASS(TFormat)>
-        __R_CONDITIONAL_TEMPLATE_METHOD(void, Log_IfNullAllocMsg)(__R_CONDITIONAL_FN_PARAMS const PointerT& pointer, const TFormat& format) WI_NOEXCEPT
+        __R_CONDITIONAL_TEMPLATE_METHOD(void, Log_IfNullAllocMsg)(__R_CONDITIONAL_FN_PARAMS const PointerT& pointer, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__R_LAZY_NS_NAME::_Log_HrMsgLazyReporter)
         {
             if (pointer == nullptr) __WI_UNLIKELY
             {
@@ -6486,7 +6603,8 @@ namespace details
 
         template <__R_CONDITIONAL_PARTIAL_TEMPLATE typename TFormat, __R_ENABLE_IF_IS_CLASS(TFormat)>
         _Post_satisfies_(return == condition)
-            __R_CONDITIONAL_TEMPLATE_METHOD(bool, Log_HrIfMsg)(__R_CONDITIONAL_FN_PARAMS HRESULT hr, bool condition, const TFormat& format) WI_NOEXCEPT
+            __R_CONDITIONAL_TEMPLATE_METHOD(bool, Log_HrIfMsg)(__R_CONDITIONAL_FN_PARAMS HRESULT hr, bool condition, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__R_LAZY_NS_NAME::_Log_HrMsgLazyReporter)
         {
             if (condition) __WI_UNLIKELY
             {
@@ -6498,7 +6616,8 @@ namespace details
 
         template <__R_CONDITIONAL_PARTIAL_TEMPLATE typename PointerT, typename TFormat, __R_ENABLE_IF_IS_NOT_CLASS(PointerT), __R_ENABLE_IF_IS_CLASS(TFormat)>
         _Post_satisfies_(return == pointer) __R_CONDITIONAL_TEMPLATE_METHOD(PointerT, Log_HrIfNullMsg)(
-            __R_CONDITIONAL_FN_PARAMS HRESULT hr, _Pre_maybenull_ PointerT pointer, const TFormat& format) WI_NOEXCEPT
+            __R_CONDITIONAL_FN_PARAMS HRESULT hr, _Pre_maybenull_ PointerT pointer, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__R_LAZY_NS_NAME::_Log_HrMsgLazyReporter)
         {
             if (pointer == nullptr) __WI_UNLIKELY
             {
@@ -6510,7 +6629,8 @@ namespace details
 
         template <__R_CONDITIONAL_PARTIAL_TEMPLATE typename PointerT, typename TFormat, __R_ENABLE_IF_IS_CLASS(PointerT), __R_ENABLE_IF_IS_CLASS(TFormat)>
         __R_CONDITIONAL_TEMPLATE_METHOD(void, Log_HrIfNullMsg)(
-            __R_CONDITIONAL_FN_PARAMS HRESULT hr, _In_opt_ const PointerT& pointer, const TFormat& format) WI_NOEXCEPT
+            __R_CONDITIONAL_FN_PARAMS HRESULT hr, _In_opt_ const PointerT& pointer, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__R_LAZY_NS_NAME::_Log_HrMsgLazyReporter)
         {
             if (pointer == nullptr) __WI_UNLIKELY
             {
@@ -6521,7 +6641,8 @@ namespace details
 
         template <__R_CONDITIONAL_PARTIAL_TEMPLATE typename TFormat, __R_ENABLE_IF_IS_CLASS(TFormat)>
         _Post_satisfies_(return == condition)
-            __R_CONDITIONAL_TEMPLATE_METHOD(bool, Log_GetLastErrorIfMsg)(__R_CONDITIONAL_FN_PARAMS bool condition, const TFormat& format) WI_NOEXCEPT
+            __R_CONDITIONAL_TEMPLATE_METHOD(bool, Log_GetLastErrorIfMsg)(__R_CONDITIONAL_FN_PARAMS bool condition, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__R_LAZY_NS_NAME::_Log_GetLastErrorMsgLazyReporter)
         {
             if (condition) __WI_UNLIKELY
             {
@@ -6534,7 +6655,8 @@ namespace details
 
         template <__R_CONDITIONAL_PARTIAL_TEMPLATE typename PointerT, typename TFormat, __R_ENABLE_IF_IS_NOT_CLASS(PointerT), __R_ENABLE_IF_IS_CLASS(TFormat)>
         _Post_satisfies_(return == pointer) __R_CONDITIONAL_TEMPLATE_METHOD(PointerT, Log_GetLastErrorIfNullMsg)(
-            __R_CONDITIONAL_FN_PARAMS _Pre_maybenull_ PointerT pointer, const TFormat& format) WI_NOEXCEPT
+            __R_CONDITIONAL_FN_PARAMS _Pre_maybenull_ PointerT pointer, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__R_LAZY_NS_NAME::_Log_GetLastErrorMsgLazyReporter)
         {
             if (pointer == nullptr) __WI_UNLIKELY
             {
@@ -6547,7 +6669,8 @@ namespace details
 
         template <__R_CONDITIONAL_PARTIAL_TEMPLATE typename PointerT, typename TFormat, __R_ENABLE_IF_IS_CLASS(PointerT), __R_ENABLE_IF_IS_CLASS(TFormat)>
         __R_CONDITIONAL_TEMPLATE_METHOD(void, Log_GetLastErrorIfNullMsg)(
-            __R_CONDITIONAL_FN_PARAMS _In_opt_ const PointerT& pointer, const TFormat& format) WI_NOEXCEPT
+            __R_CONDITIONAL_FN_PARAMS _In_opt_ const PointerT& pointer, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__R_LAZY_NS_NAME::_Log_GetLastErrorMsgLazyReporter)
         {
             if (pointer == nullptr) __WI_UNLIKELY
             {
@@ -6559,7 +6682,8 @@ namespace details
 
         template <__R_CONDITIONAL_PARTIAL_TEMPLATE typename TFormat, __R_ENABLE_IF_IS_CLASS(TFormat)>
         _Post_satisfies_(return == status)
-            __R_CONDITIONAL_TEMPLATE_METHOD(NTSTATUS, Log_IfNtStatusFailedMsg)(__R_CONDITIONAL_FN_PARAMS NTSTATUS status, const TFormat& format) WI_NOEXCEPT
+            __R_CONDITIONAL_TEMPLATE_METHOD(NTSTATUS, Log_IfNtStatusFailedMsg)(__R_CONDITIONAL_FN_PARAMS NTSTATUS status, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__R_LAZY_NS_NAME::_Log_NtStatusMsgLazyReporter)
         {
             if (FAILED_NTSTATUS(status)) __WI_UNLIKELY
             {
@@ -6568,7 +6692,7 @@ namespace details
             }
             return status;
         }
-#endif // RESULT_LAZY_MESSAGE_ARGUMENTS
+#endif // WIL_RESULT_LAZY_MESSAGE_ARGUMENTS
     } // namespace __R_NS_NAME
 
     namespace __RFF_NS_NAME
@@ -7244,8 +7368,8 @@ namespace details
             }
         }
 
-#if (RESULT_LAZY_MESSAGE_ARGUMENTS == 1) && !defined(_PREFAST_)
-        // The conditional methods of the FAIL_FAST_XXX_MSG macros when RESULT_LAZY_MESSAGE_ARGUMENTS is 1: see those of the
+#if (WIL_RESULT_LAZY_MESSAGE_ARGUMENTS == 1) && !defined(_PREFAST_)
+        // The conditional methods of the FAIL_FAST_XXX_MSG macros when WIL_RESULT_LAZY_MESSAGE_ARGUMENTS is 1: see those of the
         // LOG_XXX_MSG macros above. Report does not return (RESULT_NORETURN).
         namespace __RFF_LAZY_NS_NAME
         {
@@ -7312,7 +7436,8 @@ namespace details
         template <__RFF_CONDITIONAL_PARTIAL_TEMPLATE typename TFormat, __R_ENABLE_IF_IS_CLASS(TFormat)>
         _Post_satisfies_(return == hr) _When_(FAILED(hr), _Analysis_noreturn_)
         __RFF_CONDITIONAL_TEMPLATE_METHOD(HRESULT, FailFast_IfFailedMsg)
-        (__RFF_CONDITIONAL_FN_PARAMS HRESULT hr, const TFormat& format) WI_NOEXCEPT
+        (__RFF_CONDITIONAL_FN_PARAMS HRESULT hr, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__RFF_LAZY_NS_NAME::_FailFast_HrMsgLazyReporter)
         {
             if (FAILED(hr)) __WI_UNLIKELY
             {
@@ -7326,7 +7451,8 @@ namespace details
         template <__RFF_CONDITIONAL_PARTIAL_TEMPLATE typename TFormat, __R_ENABLE_IF_IS_CLASS(TFormat)>
         _Post_satisfies_(return == ret) _When_(!ret, _Analysis_noreturn_)
         __RFF_CONDITIONAL_TEMPLATE_METHOD(BOOL, FailFast_IfWin32BoolFalseMsg)
-        (__RFF_CONDITIONAL_FN_PARAMS BOOL ret, const TFormat& format) WI_NOEXCEPT
+        (__RFF_CONDITIONAL_FN_PARAMS BOOL ret, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__RFF_LAZY_NS_NAME::_FailFast_GetLastErrorMsgLazyReporter)
         {
             if (!ret) __WI_UNLIKELY
             {
@@ -7341,7 +7467,8 @@ namespace details
         template <__RFF_CONDITIONAL_PARTIAL_TEMPLATE typename TFormat, __R_ENABLE_IF_IS_CLASS(TFormat)>
         _Post_satisfies_(return == err) _When_(FAILED_WIN32(err), _Analysis_noreturn_)
         __RFF_CONDITIONAL_TEMPLATE_METHOD(DWORD, FailFast_IfWin32ErrorMsg)
-        (__RFF_CONDITIONAL_FN_PARAMS DWORD err, const TFormat& format) WI_NOEXCEPT
+        (__RFF_CONDITIONAL_FN_PARAMS DWORD err, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__RFF_LAZY_NS_NAME::_FailFast_Win32MsgLazyReporter)
         {
             if (FAILED_WIN32(err)) __WI_UNLIKELY
             {
@@ -7355,7 +7482,8 @@ namespace details
         template <__RFF_CONDITIONAL_PARTIAL_TEMPLATE typename PointerT, typename TFormat, __R_ENABLE_IF_IS_NOT_CLASS(PointerT), __R_ENABLE_IF_IS_CLASS(TFormat)>
         _Post_satisfies_(return == pointer) _When_(pointer == nullptr, _Analysis_noreturn_)
         __RFF_CONDITIONAL_TEMPLATE_METHOD(RESULT_NORETURN_NULL PointerT, FailFast_IfNullAllocMsg)
-        (__RFF_CONDITIONAL_FN_PARAMS _Pre_maybenull_ PointerT pointer, const TFormat& format) WI_NOEXCEPT
+        (__RFF_CONDITIONAL_FN_PARAMS _Pre_maybenull_ PointerT pointer, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__RFF_LAZY_NS_NAME::_FailFast_HrMsgLazyReporter)
         {
             if (pointer == nullptr) __WI_UNLIKELY
             {
@@ -7368,7 +7496,8 @@ namespace details
 
         template <__RFF_CONDITIONAL_PARTIAL_TEMPLATE typename PointerT, typename TFormat, __R_ENABLE_IF_IS_CLASS(PointerT), __R_ENABLE_IF_IS_CLASS(TFormat)>
         __RFF_CONDITIONAL_TEMPLATE_METHOD(void, FailFast_IfNullAllocMsg)(
-            __RFF_CONDITIONAL_FN_PARAMS const PointerT& pointer, const TFormat& format) WI_NOEXCEPT
+            __RFF_CONDITIONAL_FN_PARAMS const PointerT& pointer, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__RFF_LAZY_NS_NAME::_FailFast_HrMsgLazyReporter)
         {
             if (pointer == nullptr) __WI_UNLIKELY
             {
@@ -7381,7 +7510,8 @@ namespace details
         template <__RFF_CONDITIONAL_PARTIAL_TEMPLATE typename TFormat, __R_ENABLE_IF_IS_CLASS(TFormat)>
         _Post_satisfies_(return == condition) _When_(condition, _Analysis_noreturn_)
         __RFF_CONDITIONAL_TEMPLATE_METHOD(bool, FailFast_HrIfMsg)
-        (__RFF_CONDITIONAL_FN_PARAMS HRESULT hr, bool condition, const TFormat& format) WI_NOEXCEPT
+        (__RFF_CONDITIONAL_FN_PARAMS HRESULT hr, bool condition, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__RFF_LAZY_NS_NAME::_FailFast_HrMsgLazyReporter)
         {
             if (condition) __WI_UNLIKELY
             {
@@ -7395,7 +7525,8 @@ namespace details
         template <__RFF_CONDITIONAL_PARTIAL_TEMPLATE typename PointerT, typename TFormat, __R_ENABLE_IF_IS_NOT_CLASS(PointerT), __R_ENABLE_IF_IS_CLASS(TFormat)>
         _Post_satisfies_(return == pointer) _When_(pointer == nullptr, _Analysis_noreturn_)
         __RFF_CONDITIONAL_TEMPLATE_METHOD(RESULT_NORETURN_NULL PointerT, FailFast_HrIfNullMsg)
-        (__RFF_CONDITIONAL_FN_PARAMS HRESULT hr, _Pre_maybenull_ PointerT pointer, const TFormat& format) WI_NOEXCEPT
+        (__RFF_CONDITIONAL_FN_PARAMS HRESULT hr, _Pre_maybenull_ PointerT pointer, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__RFF_LAZY_NS_NAME::_FailFast_HrMsgLazyReporter)
         {
             if (pointer == nullptr) __WI_UNLIKELY
             {
@@ -7408,7 +7539,8 @@ namespace details
 
         template <__RFF_CONDITIONAL_PARTIAL_TEMPLATE typename PointerT, typename TFormat, __R_ENABLE_IF_IS_CLASS(PointerT), __R_ENABLE_IF_IS_CLASS(TFormat)>
         __RFF_CONDITIONAL_TEMPLATE_METHOD(void, FailFast_HrIfNullMsg)(
-            __RFF_CONDITIONAL_FN_PARAMS HRESULT hr, _In_opt_ const PointerT& pointer, const TFormat& format) WI_NOEXCEPT
+            __RFF_CONDITIONAL_FN_PARAMS HRESULT hr, _In_opt_ const PointerT& pointer, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__RFF_LAZY_NS_NAME::_FailFast_HrMsgLazyReporter)
         {
             if (pointer == nullptr) __WI_UNLIKELY
             {
@@ -7421,7 +7553,8 @@ namespace details
         template <__RFF_CONDITIONAL_PARTIAL_TEMPLATE typename TFormat, __R_ENABLE_IF_IS_CLASS(TFormat)>
         _Post_satisfies_(return == condition) _When_(condition, _Analysis_noreturn_)
         __RFF_CONDITIONAL_TEMPLATE_METHOD(bool, FailFast_GetLastErrorIfMsg)
-        (__RFF_CONDITIONAL_FN_PARAMS bool condition, const TFormat& format) WI_NOEXCEPT
+        (__RFF_CONDITIONAL_FN_PARAMS bool condition, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__RFF_LAZY_NS_NAME::_FailFast_GetLastErrorMsgLazyReporter)
         {
             if (condition) __WI_UNLIKELY
             {
@@ -7436,7 +7569,8 @@ namespace details
         template <__RFF_CONDITIONAL_PARTIAL_TEMPLATE typename PointerT, typename TFormat, __R_ENABLE_IF_IS_NOT_CLASS(PointerT), __R_ENABLE_IF_IS_CLASS(TFormat)>
         _Post_satisfies_(return == pointer) _When_(pointer == nullptr, _Analysis_noreturn_)
         __RFF_CONDITIONAL_TEMPLATE_METHOD(RESULT_NORETURN_NULL PointerT, FailFast_GetLastErrorIfNullMsg)
-        (__RFF_CONDITIONAL_FN_PARAMS _Pre_maybenull_ PointerT pointer, const TFormat& format) WI_NOEXCEPT
+        (__RFF_CONDITIONAL_FN_PARAMS _Pre_maybenull_ PointerT pointer, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__RFF_LAZY_NS_NAME::_FailFast_GetLastErrorMsgLazyReporter)
         {
             if (pointer == nullptr) __WI_UNLIKELY
             {
@@ -7450,7 +7584,8 @@ namespace details
 
         template <__RFF_CONDITIONAL_PARTIAL_TEMPLATE typename PointerT, typename TFormat, __R_ENABLE_IF_IS_CLASS(PointerT), __R_ENABLE_IF_IS_CLASS(TFormat)>
         __RFF_CONDITIONAL_TEMPLATE_METHOD(void, FailFast_GetLastErrorIfNullMsg)(
-            __RFF_CONDITIONAL_FN_PARAMS _In_opt_ const PointerT& pointer, const TFormat& format) WI_NOEXCEPT
+            __RFF_CONDITIONAL_FN_PARAMS _In_opt_ const PointerT& pointer, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__RFF_LAZY_NS_NAME::_FailFast_GetLastErrorMsgLazyReporter)
         {
             if (pointer == nullptr) __WI_UNLIKELY
             {
@@ -7464,7 +7599,8 @@ namespace details
         template <__RFF_CONDITIONAL_PARTIAL_TEMPLATE typename TFormat, __R_ENABLE_IF_IS_CLASS(TFormat)>
         _Post_satisfies_(return == status) _When_(FAILED_NTSTATUS(status), _Analysis_noreturn_)
         __RFF_CONDITIONAL_TEMPLATE_METHOD(NTSTATUS, FailFast_IfNtStatusFailedMsg)
-        (__RFF_CONDITIONAL_FN_PARAMS NTSTATUS status, const TFormat& format) WI_NOEXCEPT
+        (__RFF_CONDITIONAL_FN_PARAMS NTSTATUS status, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__RFF_LAZY_NS_NAME::_FailFast_NtStatusMsgLazyReporter)
         {
             if (FAILED_NTSTATUS(status)) __WI_UNLIKELY
             {
@@ -7478,7 +7614,8 @@ namespace details
         template <__RFF_CONDITIONAL_PARTIAL_TEMPLATE typename TFormat, __R_ENABLE_IF_IS_CLASS(TFormat)>
         _Post_satisfies_(return == condition) _When_(condition, _Analysis_noreturn_)
         __RFF_CONDITIONAL_TEMPLATE_METHOD(bool, FailFast_IfMsg)
-        (__RFF_CONDITIONAL_FN_PARAMS bool condition, const TFormat& format) WI_NOEXCEPT
+        (__RFF_CONDITIONAL_FN_PARAMS bool condition, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__RFF_LAZY_NS_NAME::_FailFast_HrMsgLazyReporter)
         {
             if (condition) __WI_UNLIKELY
             {
@@ -7492,7 +7629,8 @@ namespace details
         template <__RFF_CONDITIONAL_PARTIAL_TEMPLATE typename PointerT, typename TFormat, __R_ENABLE_IF_IS_NOT_CLASS(PointerT), __R_ENABLE_IF_IS_CLASS(TFormat)>
         _Post_satisfies_(return == pointer) _When_(pointer == nullptr, _Analysis_noreturn_)
         __RFF_CONDITIONAL_TEMPLATE_METHOD(RESULT_NORETURN_NULL PointerT, FailFast_IfNullMsg)
-        (__RFF_CONDITIONAL_FN_PARAMS _Pre_maybenull_ PointerT pointer, const TFormat& format) WI_NOEXCEPT
+        (__RFF_CONDITIONAL_FN_PARAMS _Pre_maybenull_ PointerT pointer, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__RFF_LAZY_NS_NAME::_FailFast_HrMsgLazyReporter)
         {
             if (pointer == nullptr) __WI_UNLIKELY
             {
@@ -7505,7 +7643,8 @@ namespace details
 
         template <__RFF_CONDITIONAL_PARTIAL_TEMPLATE typename PointerT, typename TFormat, __R_ENABLE_IF_IS_CLASS(PointerT), __R_ENABLE_IF_IS_CLASS(TFormat)>
         __RFF_CONDITIONAL_TEMPLATE_METHOD(void, FailFast_IfNullMsg)(
-            __RFF_CONDITIONAL_FN_PARAMS _In_opt_ const PointerT& pointer, const TFormat& format) WI_NOEXCEPT
+            __RFF_CONDITIONAL_FN_PARAMS _In_opt_ const PointerT& pointer, const TFormat& format)
+            __WI_LAZY_NOEXCEPT(__RFF_LAZY_NS_NAME::_FailFast_HrMsgLazyReporter)
         {
             if (pointer == nullptr) __WI_UNLIKELY
             {
@@ -7514,7 +7653,7 @@ namespace details
                 __WI_ANALYSIS_ASSUME(false); // The report above does not return (RESULT_NORETURN).
             }
         }
-#endif // RESULT_LAZY_MESSAGE_ARGUMENTS
+#endif // WIL_RESULT_LAZY_MESSAGE_ARGUMENTS
 
         //*****************************************************************************
         // FailFast Immediate Macros
@@ -8140,8 +8279,8 @@ namespace details
             return status;
         }
 
-#if (RESULT_LAZY_MESSAGE_ARGUMENTS == 1) && !defined(_PREFAST_)
-        // The conditional methods of the THROW_XXX_MSG macros when RESULT_LAZY_MESSAGE_ARGUMENTS is 1: see those of the
+#if (WIL_RESULT_LAZY_MESSAGE_ARGUMENTS == 1) && !defined(_PREFAST_)
+        // The conditional methods of the THROW_XXX_MSG macros when WIL_RESULT_LAZY_MESSAGE_ARGUMENTS is 1: see those of the
         // LOG_XXX_MSG macros above. Report does not return (RESULT_NORETURN).
         namespace __R_LAZY_NS_NAME
         {
@@ -8385,7 +8524,7 @@ namespace details
             }
             return status;
         }
-#endif // RESULT_LAZY_MESSAGE_ARGUMENTS
+#endif // WIL_RESULT_LAZY_MESSAGE_ARGUMENTS
 #endif // WIL_ENABLE_EXCEPTIONS
 
     } // namespace __R_NS_NAME
