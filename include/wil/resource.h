@@ -7098,7 +7098,8 @@ namespace details
 /// @endcond
 
 //! Calls WdfWaitLockRelease on destruction (or reset()). This is a class, and not an alias of unique_any, to annotate its
-//! operator bool: code analysis only takes the annotation into account on the guard's own type. It adds no state and no behavior.
+//! operator bool and its reset(): code analysis only takes the annotations into account on the guard's own type. It adds no
+//! state and no behavior.
 class wdf_wait_lock_release_scope_exit : public details::unique_wdf_wait_lock_release
 {
     using base_t = details::unique_wdf_wait_lock_release;
@@ -7110,6 +7111,14 @@ public:
     wdf_wait_lock_release_scope_exit() = default;
     wdf_wait_lock_release_scope_exit(wdf_wait_lock_release_scope_exit&&) = default;
     wdf_wait_lock_release_scope_exit& operator=(wdf_wait_lock_release_scope_exit&&) = default;
+
+    // Tells code analysis that reset() releases the lock, so that it reports a guarded access after an early release.
+    _Releases_lock_(*this)
+    void reset() WI_NOEXCEPT
+    {
+        base_t::reset();
+        _Analysis_assume_smart_lock_released_(*this);
+    }
 
     // Relates the test of the guard returned by try_acquire_wdf_wait_lock to the lock: it is held where the test succeeded.
     WI_NODISCARD
@@ -7124,13 +7133,15 @@ public:
 using unique_wdf_device_init = unique_any<WDFDEVICE_INIT*, decltype(&::WdfDeviceInitFree), ::WdfDeviceInitFree>;
 #endif
 
-// The lock annotations below name the returned guard, and declare it to be the same lock as the 'lock' parameter, so that code
-// analysis sees the lock released when the guard is destroyed. Annotating only the parameter would leave the caller holding a
-// lock that is never seen to be released (C26165). See also AcquireSRWLockExclusive.
+// The lock annotations below name the returned guard, and declare it to be the same lock as '*lock', so that code analysis
+// sees the lock released when the guard is destroyed. Annotating only the parameter would leave the caller holding a lock
+// that is never seen to be released (C26165). The lock is named '*lock': code analysis matches a _Guarded_by_ on a member
+// of handle type only in its dereferenced form, _Guarded_by_(*Lock), so callers name the lock '*Lock' in _Guarded_by_ and
+// _Requires_lock_held_ alike. See also AcquireSRWLockExclusive.
 WI_NODISCARD inline _IRQL_requires_max_(PASSIVE_LEVEL)
-_Requires_lock_not_held_(lock)
+_Requires_lock_not_held_(*lock)
 _Acquires_lock_(return)
-_Post_same_lock_(lock, return)
+_Post_same_lock_(*lock, return)
 wdf_wait_lock_release_scope_exit acquire_wdf_wait_lock(WDFWAITLOCK lock) WI_NOEXCEPT
 {
     ::WdfWaitLockAcquire(lock, nullptr);
@@ -7139,7 +7150,7 @@ wdf_wait_lock_release_scope_exit acquire_wdf_wait_lock(WDFWAITLOCK lock) WI_NOEX
 }
 
 WI_NODISCARD inline _IRQL_requires_max_(APC_LEVEL)
-_Post_same_lock_(lock, return)
+_Post_same_lock_(*lock, return)
 wdf_wait_lock_release_scope_exit try_acquire_wdf_wait_lock(WDFWAITLOCK lock) WI_NOEXCEPT
 {
     LONGLONG timeout = 0;
